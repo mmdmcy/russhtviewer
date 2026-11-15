@@ -3,13 +3,14 @@
 //! A tmux window with your devices in a sidebar on the left and the shell
 //! of the one you picked on the right. Click another device and the right
 //! side switches to it; sessions keep running on each device, so switching
-//! back is instant. No agent, no token, no open port: it opens plain SSH,
-//! through LinuxMice (`lmice open DEVICE`) when that is installed, else
-//! through the hosts in `~/.ssh/config`.
+//! back is instant. No agent, no token, no open port: it opens plain SSH to
+//! the hosts in `~/.ssh/config`, or runs the commands its settings name (a
+//! fleet tool's device list and connection).
 //!
 //! Needs tmux. Runs wherever tmux does: Linux, macOS, WSL on Windows.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,39 +29,77 @@ struct Device {
     state: String,
 }
 
-/// Where devices and connections come from.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Source {
-    /// LinuxMice's fleet: names, reachability, keys and jumps.
-    Lmice,
-    /// Plain `Host` entries in `~/.ssh/config`.
-    SshConfig,
+/// Where devices come from and how one is reached, each a command
+/// (`~/.config/russhtviewer/config`, one `key = command words` per line).
+/// Without one: the `Host` entries in `~/.ssh/config`, `ssh -t DEVICE`, and
+/// no desktop.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Settings {
+    /// Prints the devices as JSON: objects with a `name` (or `id`) and an
+    /// optional `state` (`online`; anything else is offline).
+    devices: Vec<String>,
+    /// Opens a shell on a device; the device's name follows its words.
+    connect: Vec<String>,
+    /// Opens a device's desktop; the device's name follows its words.
+    desktop: Vec<String>,
 }
 
-/// `lmice` on the PATH, or in `~/.local/bin` (where it is installed, and
-/// which non-login shells often leave off the PATH).
-fn lmice() -> Option<String> {
-    let works = |program: &str| {
-        Command::new(program)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    };
-    if works("lmice") {
-        return Some("lmice".to_string());
+fn config_path() -> Option<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if Path::new(&dir).is_absolute() => {
+            Some(PathBuf::from(dir).join("russhtviewer/config"))
+        }
+        _ => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/russhtviewer/config")),
     }
-    let local = format!("{}/.local/bin/lmice", std::env::var("HOME").ok()?);
-    works(&local).then_some(local)
 }
 
-fn source() -> Source {
-    if lmice().is_some() { Source::Lmice } else { Source::SshConfig }
+fn parse_settings(text: &str) -> Settings {
+    let mut settings = Settings::default();
+    for line in text.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let words = value.split_whitespace().map(str::to_string).collect();
+        match key.trim() {
+            "devices" => settings.devices = words,
+            "connect" => settings.connect = words,
+            "desktop" => settings.desktop = words,
+            _ => {}
+        }
+    }
+    settings
 }
 
-/// The string after `"key":` in a JSON object; enough for lmice's fleet
-/// status without a JSON library (names and states hold no quotes).
+fn settings() -> Settings {
+    config_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_settings(&text))
+        .unwrap_or_default()
+}
+
+/// A command's program: as named when it is on the PATH, else from
+/// `~/.local/bin`, where user tools are installed and which non-login shells
+/// often leave off the PATH.
+fn program(name: &str) -> String {
+    if name.contains('/') {
+        return name.to_string();
+    }
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()));
+    match std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin").join(name)) {
+        Some(local) if !on_path && local.is_file() => local.display().to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// The settings' words as a command, with `device` after them.
+fn command(words: &[String], device: Option<&str>) -> Option<Command> {
+    let (first, rest) = words.split_first()?;
+    let mut command = Command::new(program(first));
+    command.args(rest).args(device);
+    Some(command)
+}
+
+/// The string after `"key":` in a JSON object; enough for a device list
+/// without a JSON library (names and states hold no quotes).
 fn json_string<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     let pattern = format!("\"{key}\"");
     let start = object.find(&pattern)? + pattern.len();
@@ -69,22 +108,21 @@ fn json_string<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find('"')?])
 }
 
-/// Devices from `lmice --format json fleet status`.
-fn parse_fleet(json: &str) -> Vec<Device> {
-    let Some(at) = json.find("\"devices\"") else {
-        return Vec::new();
-    };
-    json[at..]
-        .split('{')
+/// Devices from the `devices` command's JSON: every object with a plain
+/// `name` (or `id`), wherever it sits.
+fn parse_devices(json: &str) -> Vec<Device> {
+    json.split('{')
         .skip(1)
         .filter_map(|object| {
-            let name = json_string(object, "id")?;
+            let name = json_string(object, "name")
+                .filter(|name| plain(name))
+                .or_else(|| json_string(object, "id").filter(|name| plain(name)))?;
             let state = match json_string(object, "state").unwrap_or("") {
                 "online" => "online",
                 "" => "unknown",
                 _ => "offline",
             };
-            plain(name).then(|| Device {
+            Some(Device {
                 name: name.to_string(),
                 state: state.to_string(),
             })
@@ -125,16 +163,15 @@ fn parse_ssh_config(text: &str) -> Vec<Device> {
     devices
 }
 
-fn devices(source: Source) -> Vec<Device> {
-    match source {
-        Source::Lmice => Command::new(lmice().unwrap_or_else(|| "lmice".to_string()))
-            .args(["--format", "json", "fleet", "status"])
+fn devices(settings: &Settings) -> Vec<Device> {
+    match command(&settings.devices, None) {
+        Some(mut command) => command
             .stderr(Stdio::null())
             .output()
-            .map(|output| parse_fleet(&String::from_utf8_lossy(&output.stdout)))
+            .map(|output| parse_devices(&String::from_utf8_lossy(&output.stdout)))
             .unwrap_or_default(),
-        Source::SshConfig => std::env::var_os("HOME")
-            .map(|home| std::path::PathBuf::from(home).join(".ssh/config"))
+        None => std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".ssh/config"))
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|text| parse_ssh_config(&text))
             .unwrap_or_default(),
@@ -270,14 +307,19 @@ fn select(device: &str) -> i32 {
     0
 }
 
-/// Opens `device`'s desktop in the browser (`lmice desktop`) on the right.
-fn desktop(device: &str) -> i32 {
+/// Opens `device`'s desktop (the settings' `desktop` command) on the right.
+fn desktop(words: &[String], device: &str) -> i32 {
     let view = option("@russh_view");
+    let Some((first, rest)) = words.split_first() else { return 1 };
     if view.is_empty() || !plain(device) {
         return 1;
     }
-    let lmice = lmice().unwrap_or_else(|| "lmice".to_string());
-    let command = format!("{} desktop {}", quote(&lmice), quote(device));
+    let command = std::iter::once(program(first))
+        .chain(rest.iter().cloned())
+        .chain(std::iter::once(device.to_string()))
+        .map(|word| quote(&word))
+        .collect::<Vec<_>>()
+        .join(" ");
     let _ = tmux(&["respawn-pane", "-k", "-t", &view, &command]);
     let _ = tmux(&["select-pane", "-t", &view]);
     0
@@ -292,10 +334,8 @@ fn connect(device: &str, in_viewer: bool) -> i32 {
     let status = if device == "here" {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         Command::new(shell).arg("-l").status()
-    } else if source() == Source::Lmice {
-        Command::new(lmice().unwrap_or_else(|| "lmice".to_string()))
-            .args(["open", device])
-            .status()
+    } else if let Some(mut command) = command(&settings().connect, Some(device)) {
+        command.status()
     } else {
         Command::new("ssh").args(["-t", device]).status()
     };
@@ -312,7 +352,7 @@ fn connect(device: &str, in_viewer: bool) -> i32 {
 
 fn welcome() -> i32 {
     println!(
-        "\n  Russht Viewer\n\n  Click a device on the left to open a shell there.\n  Sessions keep running on each device: click to switch back.\n\n  In the sidebar: 1-9 pick, d desktop in the browser, r refresh, q quit."
+        "\n  Russht Viewer\n\n  Click a device on the left to open a shell there.\n  Sessions keep running on each device: click to switch back.\n\n  In the sidebar: 1-9 pick, d desktop (when the settings name one), r refresh, q quit."
     );
     let _ = std::io::stdin().read(&mut [0u8; 1]);
     0
@@ -385,7 +425,7 @@ fn sidebar() -> i32 {
         .stdin(Stdio::inherit())
         .status();
     let _ = std::io::stdout().write_all(b"\x1b[?25l");
-    let source = source();
+    let settings = settings();
     let (keys, input) = mpsc::channel::<u8>();
     std::thread::spawn(move || {
         let mut byte = [0u8; 1];
@@ -406,7 +446,7 @@ fn sidebar() -> i32 {
     loop {
         if stale {
             render(&list, &option("@russh_current"), true);
-            list = std::iter::once(here.clone()).chain(devices(source)).collect();
+            list = std::iter::once(here.clone()).chain(devices(&settings)).collect();
             set_option("@russh_list", &encode(&list));
             stale = false;
             waited = Duration::ZERO;
@@ -425,8 +465,8 @@ fn sidebar() -> i32 {
             Ok(b'r') => stale = true,
             Ok(b'd') => {
                 let current = option("@russh_current");
-                if source == Source::Lmice && plain(&current) && current != "here" {
-                    desktop(&current);
+                if plain(&current) && current != "here" {
+                    desktop(&settings.desktop, &current);
                 }
             }
             Ok(digit @ b'1'..=b'9') => {
@@ -445,7 +485,7 @@ fn sidebar() -> i32 {
 }
 
 fn list_command(json: bool) -> i32 {
-    let list = devices(source());
+    let list = devices(&settings());
     if json {
         let items = list
             .iter()
@@ -467,9 +507,14 @@ Usage:
   russhtviewer devices [--json]  list the devices it knows
   russhtviewer connect DEVICE    a shell on one device here, without the viewer
 
-Devices come from LinuxMice (lmice fleet status; connected with lmice open)
-when lmice is installed, else from the Host entries in ~/.ssh/config. Plain
-SSH only: no agent, token or open port. Needs tmux.";
+Devices come from the Host entries in ~/.ssh/config and open with ssh -t,
+unless ~/.config/russhtviewer/config names commands for them, one per line:
+  devices = COMMAND   prints the devices as JSON: objects with a name (or id)
+                      and an optional state (online, else offline)
+  connect = COMMAND   opens a shell on a device; its name follows
+  desktop = COMMAND   opens a device's desktop (the d key); its name follows
+A fleet tool can write these. Plain SSH only: no agent, token or open port.
+Needs tmux.";
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -504,16 +549,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fleet_status_becomes_devices() {
-        let json = r#"{"action": "fleet.status", "devices": [
+    fn a_device_list_becomes_devices() {
+        let json = r#"{"action": "status", "devices": [
           {"id": "server", "target": "admin@192.0.2.2", "state": "online", "detail": "ok"},
           {"id": "laptop-wsl", "target": "admin@192.0.2.4", "state": "unreachable", "detail": "offline"},
           {"id": "-oProxyCommand=x", "target": "x", "state": "online"}
         ]}"#;
-        let list = parse_fleet(json);
+        let list = parse_devices(json);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0], Device { name: "server".into(), state: "online".into() });
         assert_eq!(list[1].state, "offline");
+        // Its own list (devices --json) reads back: name, else id.
+        let own = parse_devices(r#"[{"name":"desk","state":"online"},{"name":"a b","id":"spare"},{"name":"bare"}]"#);
+        let names = own.iter().map(|d| (d.name.as_str(), d.state.as_str())).collect::<Vec<_>>();
+        assert_eq!(names, [("desk", "online"), ("spare", "unknown"), ("bare", "unknown")]);
+    }
+
+    #[test]
+    fn settings_name_commands_and_nothing_else() {
+        let text = "# where devices come from\ndevices = fleet --json list\n connect=fleet open \ndesktop = fleet desktop\nother = x\nnot a line\n";
+        let settings = parse_settings(text);
+        assert_eq!(settings.devices, ["fleet", "--json", "list"]);
+        assert_eq!(settings.connect, ["fleet", "open"]);
+        assert_eq!(settings.desktop, ["fleet", "desktop"]);
+        assert_eq!(parse_settings("# nothing set\n"), Settings::default());
+        // Without settings there is no command: ssh and ~/.ssh/config.
+        assert!(command(&Settings::default().connect, Some("server")).is_none());
+        let open = command(&settings.connect, Some("server")).unwrap();
+        let args = open.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(args, ["open", "server"]);
     }
 
     #[test]

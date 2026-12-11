@@ -1,71 +1,84 @@
 # Russht Viewer
 
-Click between shells on your own devices.
+A tmux window with your devices in a sidebar and one device's shell beside it. Click a device to switch the shell; each device's session keeps running in the background.
 
-Russht Viewer opens a tmux window with your devices in a sidebar on the
-left and the shell of the one you picked on the right. Click another device
-and the right side switches to it. Sessions keep running on each device, so
-switching back is instant.
+It uses plain SSH. It runs no agent, stores no token and opens no port.
 
-```
-┌ devices ─────────┬──────────────────────────────────────────┐
-│ ● here           │ admin@server:~$                          │
-│ ● server         │                                          │
-│ ○ old-laptop     │                                          │
-│ ● laptop-wsl     │                                          │
-└──────────────────┴──────────────────────────────────────────┘
-```
 
-No agent, no token, no open port. It opens plain SSH to the `Host` entries
-in `~/.ssh/config`, or runs the commands its settings name, so a fleet tool
-that knows your devices (their names, reachability, keys and jumps) can
-supply the list and the connection.
+## Layout
+
+- `src/main.rs`: The whole program: the viewer, the sidebar, the connection, the settings reader and the unit tests.
+- `docs/architecture.md`: The three parts (viewer, sidebar, connection) and where the state lives.
+- `SECURITY.md`: The security notes: the program adds no access of its own.
+- `Cargo.toml`, `Cargo.lock`: The package. It has no dependencies.
+- `.env.example`: Placeholder settings for a fleet service. Not read by the program.
+
+
+## Status
+
+| Check                                  | Linux | macOS | Windows |
+|----------------------------------------|-------|-------|---------|
+| `cargo test --locked` (5 tests)        | Y     | N     | N       |
+| `cargo clippy --locked`, no warnings   | Y     | N     | N       |
+| `cargo fmt --check`                    | N     | N     | N       |
+| `russhtviewer` opened in tmux, by hand | N     | N     | N       |
+
+N: not run there, or the check fails. `cargo fmt --check` reports differences in 18 places, so it fails on Linux. The unit tests cover the device list, the settings and the command lines; the sidebar and the tmux panes were not run.
+
 
 ## Settings
 
-Optional, in `~/.config/russhtviewer/config` (or under `$XDG_CONFIG_HOME`),
-one command per line:
+The settings file is `~/.config/russhtviewer/config`, or `$XDG_CONFIG_HOME/russhtviewer/config`. Each line sets one command, as `key = command words`. The file is read and never written.
 
 ```
-devices = COMMAND   # prints the devices as JSON: objects with a "name" (or "id")
-                    # and an optional "state" ("online", anything else is offline)
-connect = COMMAND   # opens a shell on a device; the device's name follows
-desktop = COMMAND   # opens a device's desktop (the d key); the name follows
+devices = COMMAND   # prints the devices as JSON: objects with "name" (or "id") and an optional "state"
+connect = COMMAND   # opens a shell on a device; the device's name follows the words
+desktop = COMMAND   # opens a device's desktop; the name follows the words
 ```
 
-Each one left out falls back: devices from `~/.ssh/config`, `ssh -t DEVICE`,
-and no desktop. A program not on the PATH is also looked for in
-`~/.local/bin`.
+A key left out falls back:
+
+- `devices`: the `Host` entries in `~/.ssh/config`.
+- `connect`: `ssh -t DEVICE`.
+- `desktop`: no desktop key.
+
+A device name may hold letters, digits and `-_.@`, and must not start with `-`. Other names are refused before they reach a command line.
+
 
 ## Use
 
-```bash
-russhtviewer                   # open the viewer; click a device
-russhtviewer devices [--json]  # list the devices it knows
-russhtviewer connect DEVICE    # one device's shell here, without the viewer
+```sh
+russhtviewer                    # open the viewer; click a device
+russhtviewer devices [--json]   # list the devices it knows
+russhtviewer connect DEVICE     # one device's shell in this terminal, without the viewer
 ```
 
-In the sidebar: click a device, or press 1-9; `d` opens the current
-device's desktop (when the settings name a `desktop` command); `r` checks reachability
-again (it also does so every minute); `q` closes the viewer. Every other
-key goes to the shell on the right, so a tmux or Mobailmux on the remote
-device keeps its own Ctrl-b.
+In the sidebar:
 
-## Requirements
+| Key | Does |
+|-----|------|
+| click, or `1`-`9` | Switches the right pane to that device. |
+| `d` | Opens the current device's desktop, when `desktop` is set. |
+| `r` | Checks reachability again. The sidebar also checks every minute. |
+| `q` | Closes the viewer. |
 
-tmux, and SSH access to your devices. Runs wherever tmux does: Linux,
-macOS, and WSL on Windows (no Windows build needed; Windows Terminal shows
-it fine).
+Every other key goes to the shell on the right.
+
 
 ## Build
 
-```bash
-cargo build --release   # one binary, no dependencies
+Rust 1.85 or newer. The program uses only the standard library.
+
+```sh
+cargo build --release
+cargo test --locked
 ```
 
-Version 0.1 had its own agents, registry and shared bearer token; it is kept
-at the git tag `agent-era`. 0.2 replaced all of that with SSH.
+The binary is `target/release/russhtviewer`. Needs `tmux` at run time, and SSH access to the devices. Runs on Linux, macOS and WSL. There is no native Windows build.
+
+Version 0.1 had its own agents, registry and shared token. That code is kept at the git tag `agent-era`. Version 0.2 replaced it with SSH.
+
 
 ## License
 
-MIT or Apache-2.0.
+MIT or Apache-2.0, see `LICENSE-MIT` and `LICENSE-APACHE`.

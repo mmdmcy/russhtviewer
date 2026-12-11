@@ -49,14 +49,21 @@ fn config_path() -> Option<PathBuf> {
         Some(dir) if Path::new(&dir).is_absolute() => {
             Some(PathBuf::from(dir).join("russhtviewer/config"))
         }
-        _ => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/russhtviewer/config")),
+        _ => std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".config/russhtviewer/config")),
     }
 }
 
 fn parse_settings(text: &str) -> Settings {
     let mut settings = Settings::default();
-    for line in text.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
-        let Some((key, value)) = line.split_once('=') else { continue };
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+    {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         let words = value.split_whitespace().map(str::to_string).collect();
         match key.trim() {
             "devices" => settings.devices = words,
@@ -153,7 +160,10 @@ fn parse_ssh_config(text: &str) -> Vec<Device> {
             flush(&mut block, git, &mut devices);
             git = false;
             if key.eq_ignore_ascii_case("host") {
-                block = words.filter(|name| plain(name)).map(str::to_string).collect();
+                block = words
+                    .filter(|name| plain(name))
+                    .map(str::to_string)
+                    .collect();
             }
         } else if key.eq_ignore_ascii_case("user") && words.next() == Some("git") {
             git = true;
@@ -227,13 +237,33 @@ fn quote(text: &str) -> String {
 fn build() -> Result<(), String> {
     let me = quote(&this_program());
     let view = tmux(&[
-        "new-session", "-d", "-s", SESSION, "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}",
+        "new-session",
+        "-d",
+        "-s",
+        SESSION,
+        "-x",
+        "200",
+        "-y",
+        "50",
+        "-P",
+        "-F",
+        "#{pane_id}",
         &format!("{me} __welcome"),
     ])
     .ok_or("could not start a tmux session")?;
     let width = SIDEBAR_WIDTH.to_string();
     let sidebar = tmux(&[
-        "split-window", "-h", "-b", "-d", "-P", "-F", "#{pane_id}", "-l", &width, "-t", &view,
+        "split-window",
+        "-h",
+        "-b",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-l",
+        &width,
+        "-t",
+        &view,
         &format!("{me} __sidebar"),
     ])
     .ok_or("could not split the tmux window")?;
@@ -252,18 +282,36 @@ fn build() -> Result<(), String> {
         set_option(name, value);
     }
     let _ = tmux(&[
-        "set-hook", "-t", &target(), "window-resized",
+        "set-hook",
+        "-t",
+        &target(),
+        "window-resized",
         &format!("resize-pane -t {sidebar} -x {width}"),
     ]);
     let click = format!("run-shell -b \"{me} __click '#{{mouse_y}}'\"");
     let sidebar_only = "#{==:#{@russh_role},sidebar}";
     let _ = tmux(&[
-        "bind-key", "-T", "russh", "MouseDown1Pane", "if-shell", "-F", sidebar_only, &click,
+        "bind-key",
+        "-T",
+        "russh",
+        "MouseDown1Pane",
+        "if-shell",
+        "-F",
+        sidebar_only,
+        &click,
         "select-pane -t = ; send-keys -M",
     ]);
     for event in ["DoubleClick1Pane", "TripleClick1Pane"] {
         let _ = tmux(&[
-            "bind-key", "-T", "russh", event, "if-shell", "-F", sidebar_only, &click, "send-keys -M",
+            "bind-key",
+            "-T",
+            "russh",
+            event,
+            "if-shell",
+            "-F",
+            sidebar_only,
+            &click,
+            "send-keys -M",
         ]);
     }
     let _ = tmux(&["select-pane", "-t", &view]);
@@ -282,7 +330,11 @@ fn open() -> i32 {
             return 1;
         }
     }
-    let verb = if std::env::var_os("TMUX").is_some() { "switch-client" } else { "attach-session" };
+    let verb = if std::env::var_os("TMUX").is_some() {
+        "switch-client"
+    } else {
+        "attach-session"
+    };
     let ok = Command::new("tmux")
         .args([verb, "-t", &format!("={SESSION}")])
         .status()
@@ -310,7 +362,9 @@ fn select(device: &str) -> i32 {
 /// Opens `device`'s desktop (the settings' `desktop` command) on the right.
 fn desktop(words: &[String], device: &str) -> i32 {
     let view = option("@russh_view");
-    let Some((first, rest)) = words.split_first() else { return 1 };
+    let Some((first, rest)) = words.split_first() else {
+        return 1;
+    };
     if view.is_empty() || !plain(device) {
         return 1;
     }
@@ -339,7 +393,9 @@ fn connect(device: &str, in_viewer: bool) -> i32 {
     } else {
         Command::new("ssh").args(["-t", device]).status()
     };
-    let code = status.map(|status| status.code().unwrap_or(1)).unwrap_or(127);
+    let code = status
+        .map(|status| status.code().unwrap_or(1))
+        .unwrap_or(127);
     if in_viewer {
         println!(
             "\n[{device}: disconnected{}] click a device on the left",
@@ -394,7 +450,11 @@ fn click(y: &str) -> i32 {
 
 fn render(list: &[Device], current: &str, loading: bool) {
     let mut out = String::from("\x1b[H\x1b[2J\x1b[1m devices\x1b[0m");
-    out.push_str(if loading { " \x1b[2m(checking)\x1b[0m\r\n\r\n" } else { "\r\n\r\n" });
+    out.push_str(if loading {
+        " \x1b[2m(checking)\x1b[0m\r\n\r\n"
+    } else {
+        "\r\n\r\n"
+    });
     for device in list {
         let dot = match device.state.as_str() {
             "online" => "\x1b[32m●\x1b[0m",
@@ -446,7 +506,9 @@ fn sidebar() -> i32 {
     loop {
         if stale {
             render(&list, &option("@russh_current"), true);
-            list = std::iter::once(here.clone()).chain(devices(&settings)).collect();
+            list = std::iter::once(here.clone())
+                .chain(devices(&settings))
+                .collect();
             set_option("@russh_list", &encode(&list));
             stale = false;
             waited = Duration::ZERO;
@@ -489,7 +551,12 @@ fn list_command(json: bool) -> i32 {
     if json {
         let items = list
             .iter()
-            .map(|device| format!("{{\"name\":\"{}\",\"state\":\"{}\"}}", device.name, device.state))
+            .map(|device| {
+                format!(
+                    "{{\"name\":\"{}\",\"state\":\"{}\"}}",
+                    device.name, device.state
+                )
+            })
             .collect::<Vec<_>>();
         println!("[{}]", items.join(","));
     } else {
@@ -557,12 +624,30 @@ mod tests {
         ]}"#;
         let list = parse_devices(json);
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0], Device { name: "server".into(), state: "online".into() });
+        assert_eq!(
+            list[0],
+            Device {
+                name: "server".into(),
+                state: "online".into()
+            }
+        );
         assert_eq!(list[1].state, "offline");
         // Its own list (devices --json) reads back: name, else id.
-        let own = parse_devices(r#"[{"name":"desk","state":"online"},{"name":"a b","id":"spare"},{"name":"bare"}]"#);
-        let names = own.iter().map(|d| (d.name.as_str(), d.state.as_str())).collect::<Vec<_>>();
-        assert_eq!(names, [("desk", "online"), ("spare", "unknown"), ("bare", "unknown")]);
+        let own = parse_devices(
+            r#"[{"name":"desk","state":"online"},{"name":"a b","id":"spare"},{"name":"bare"}]"#,
+        );
+        let names = own
+            .iter()
+            .map(|d| (d.name.as_str(), d.state.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                ("desk", "online"),
+                ("spare", "unknown"),
+                ("bare", "unknown")
+            ]
+        );
     }
 
     #[test]
@@ -576,22 +661,34 @@ mod tests {
         // Without settings there is no command: ssh and ~/.ssh/config.
         assert!(command(&Settings::default().connect, Some("server")).is_none());
         let open = command(&settings.connect, Some("server")).unwrap();
-        let args = open.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let args = open
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
         assert_eq!(args, ["open", "server"]);
     }
 
     #[test]
     fn ssh_config_hosts_without_patterns() {
         let text = "Host server\n  HostName 192.0.2.2\nHost *\n  ServerAliveInterval 30\nhost laptop desk\nHost server\nHostName x\nHost github.com\n  User git\n";
-        let names = parse_ssh_config(text).into_iter().map(|d| d.name).collect::<Vec<_>>();
+        let names = parse_ssh_config(text)
+            .into_iter()
+            .map(|d| d.name)
+            .collect::<Vec<_>>();
         assert_eq!(names, ["server", "laptop", "desk"]);
     }
 
     #[test]
     fn clicks_map_to_rows_and_the_list_round_trips() {
         let list = vec![
-            Device { name: "here".into(), state: "online".into() },
-            Device { name: "mini".into(), state: "offline".into() },
+            Device {
+                name: "here".into(),
+                state: "online".into(),
+            },
+            Device {
+                name: "mini".into(),
+                state: "offline".into(),
+            },
         ];
         assert_eq!(device_at(&list, 0), None);
         assert_eq!(device_at(&list, 2).map(|d| d.name.as_str()), Some("here"));

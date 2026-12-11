@@ -20,10 +20,10 @@ It uses plain SSH. It runs no agent, stores no token and opens no port.
 |----------------------------------------|-------|-------|---------|
 | `cargo test --locked` (5 tests)        | Y     | N     | N       |
 | `cargo clippy --locked`, no warnings   | Y     | N     | N       |
-| `cargo fmt --check`                    | N     | N     | N       |
+| `cargo fmt --check`                    | Y     | N     | N       |
 | `russhtviewer` opened in tmux, by hand | N     | N     | N       |
 
-N: not run there, or the check fails. `cargo fmt --check` reports differences in 18 places, so it fails on Linux. The unit tests cover the device list, the settings and the command lines; the sidebar and the tmux panes were not run.
+N: not run there, or the check fails. The unit tests cover the device list, the settings and the command lines; the sidebar and the tmux panes were not run.
 
 
 ## Settings

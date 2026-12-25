@@ -200,6 +200,58 @@ func loadDevices(s Settings) ([]Device, error) {
 	return parseSSHConfig(string(data)), nil
 }
 
+// localHostName returns this machine's short lowercase hostname (e.g. "host"
+// from "host.local"), or "" if unavailable.
+func localHostName() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	h = strings.TrimSpace(h)
+	if short, _, ok := strings.Cut(h, "."); ok {
+		h = short
+	}
+	return strings.ToLower(strings.TrimSpace(h))
+}
+
+// isLocalDevice reports whether name refers to the local machine ("here" or
+// this machine's own short hostname).
+func isLocalDevice(name, selfHost string) bool {
+	if name == "here" {
+		return true
+	}
+	return selfHost != "" && strings.EqualFold(name, selfHost)
+}
+
+// buildSidebarDevices constructs the sidebar device list without duplicating
+// the local machine: if found already contains selfHost, that device sits first
+// as online and no synthetic "here" entry is added; otherwise "here" sits first.
+// Remaining devices are ordered online-first.
+func buildSidebarDevices(found []Device, selfHost string) []Device {
+	var selfDev *Device
+	rest := make([]Device, 0, len(found))
+	for _, d := range found {
+		if selfDev == nil && selfHost != "" && strings.EqualFold(d.Name, selfHost) {
+			copyDev := Device{Name: d.Name, State: "online"}
+			selfDev = &copyDev
+			continue
+		}
+		if d.Name == "here" {
+			continue
+		}
+		rest = append(rest, d)
+	}
+	ordered := sortDevicesOnlineFirst(rest)
+	out := make([]Device, 0, len(ordered)+1)
+	if selfDev != nil {
+		out = append(out, *selfDev)
+	} else {
+		out = append(out, Device{Name: "here", State: "online"})
+	}
+	out = append(out, ordered...)
+	return out
+}
+
 // sortDevicesOnlineFirst orders online devices before unknown and offline
 // devices while preserving each group's original order.
 func sortDevicesOnlineFirst(list []Device) []Device {

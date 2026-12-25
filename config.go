@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	version       = "0.5.2"
+	version       = "0.5.3"
 	sessionName   = "russh"
 	defaultSocket = "russhtviewer"
 	socketEnvVar  = "RUSSH_TMUX_SOCKET"

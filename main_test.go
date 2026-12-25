@@ -517,8 +517,8 @@ exec /bin/sh
 
 	// Proof 8: CLI --version and devices error/success exit codes.
 	verOut, err := exec.Command(bin, "--version").Output()
-	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.2" {
-		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.2", strings.TrimSpace(string(verOut)), err)
+	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.3" {
+		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.3", strings.TrimSpace(string(verOut)), err)
 	}
 	failScript := filepath.Join(tmpDir, "fail-devices.sh")
 	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho bad-feed >&2\nexit 1\n"), 0o755); err != nil {
@@ -614,6 +614,37 @@ func TestSortDevicesAndSSHConnectTimeout(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("sortDevicesOnlineFirst = %+v, want %+v", got, want)
+	}
+
+	// Self-device deduplication: when feed includes local host, show it once first
+	// with no separate synthetic "here"; when absent, prepend "here".
+	deduped := buildSidebarDevices([]Device{
+		{Name: "off1", State: "offline"},
+		{Name: "srv1", State: "online"},
+		{Name: "laptop", State: "unknown"},
+	}, "laptop")
+	wantDeduped := []Device{
+		{Name: "laptop", State: "online"},
+		{Name: "srv1", State: "online"},
+		{Name: "off1", State: "offline"},
+	}
+	if !reflect.DeepEqual(deduped, wantDeduped) {
+		t.Fatalf("buildSidebarDevices(with self) = %+v, want %+v", deduped, wantDeduped)
+	}
+	withHere := buildSidebarDevices([]Device{
+		{Name: "off1", State: "offline"},
+		{Name: "srv1", State: "online"},
+	}, "laptop")
+	wantWithHere := []Device{
+		{Name: "here", State: "online"},
+		{Name: "srv1", State: "online"},
+		{Name: "off1", State: "offline"},
+	}
+	if !reflect.DeepEqual(withHere, wantWithHere) {
+		t.Fatalf("buildSidebarDevices(without self) = %+v, want %+v", withHere, wantWithHere)
+	}
+	if !isLocalDevice("here", "laptop") || !isLocalDevice("Laptop", "laptop") || isLocalDevice("srv1", "laptop") {
+		t.Fatal("isLocalDevice mismatch")
 	}
 
 	c1 := buildSSHConnectCommand([]string{"ssh", "-t"}, "srv")

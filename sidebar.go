@@ -385,6 +385,7 @@ func runSidebar() int {
 		err     error
 	}
 
+	selfHost := localHostName()
 	here := Device{Name: "here", State: "online"}
 	list := []Device{here}
 	errMsg := ""
@@ -456,10 +457,7 @@ func runSidebar() int {
 				}
 			} else {
 				errMsg = ""
-				ordered := sortDevicesOnlineFirst(res.devices)
-				list = make([]Device, 0, len(ordered)+1)
-				list = append(list, here)
-				list = append(list, ordered...)
+				list = buildSidebarDevices(res.devices, selfHost)
 			}
 			t.setOption("@russh_list", encodeDevices(list))
 			t.setOption("@russh_error", errMsg)
@@ -544,12 +542,12 @@ func runSidebar() int {
 					}
 				case 'd':
 					target := t.option("@russh_current")
-					if !plain(target) || target == "here" {
-						if cursor >= 0 && cursor < len(list) && list[cursor].Name != "here" {
+					if !plain(target) || isLocalDevice(target, selfHost) {
+						if cursor >= 0 && cursor < len(list) && !isLocalDevice(list[cursor].Name, selfHost) {
 							target = list[cursor].Name
 						}
 					}
-					if len(s.Desktop) > 0 && plain(target) && target != "here" {
+					if len(s.Desktop) > 0 && plain(target) && !isLocalDevice(target, selfHost) {
 						t.openDesktop(exe, target)
 					} else if len(s.Desktop) == 0 {
 						errMsg = "desktop not set"
@@ -648,9 +646,10 @@ func connectDevice(device string, inViewer bool) int {
 		defer signal.Stop(sigCh)
 	}
 	s := loadSettings()
+	selfHost := localHostName()
 	for {
 		var cmd *exec.Cmd
-		if device == "here" {
+		if isLocalDevice(device, selfHost) {
 			shell := os.Getenv("SHELL")
 			if shell == "" {
 				shell = "/bin/sh"
@@ -708,7 +707,7 @@ func connectDevice(device string, inViewer bool) int {
 }
 
 func runDesktop(device string) int {
-	if !plain(device) || device == "here" {
+	if !plain(device) || isLocalDevice(device, localHostName()) {
 		fmt.Fprintf(os.Stderr, "not a device name: %s\n", device)
 		return 2
 	}

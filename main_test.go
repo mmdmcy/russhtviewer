@@ -517,8 +517,8 @@ exec /bin/sh
 
 	// Proof 8: CLI --version and devices error/success exit codes.
 	verOut, err := exec.Command(bin, "--version").Output()
-	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.1" {
-		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.1", strings.TrimSpace(string(verOut)), err)
+	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.2" {
+		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.2", strings.TrimSpace(string(verOut)), err)
 	}
 	failScript := filepath.Join(tmpDir, "fail-devices.sh")
 	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho bad-feed >&2\nexit 1\n"), 0o755); err != nil {
@@ -594,4 +594,116 @@ func TestCtrlCOnWelcomeQuitsCleanly(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	t.Fatal("session still exists after Ctrl-C on welcome screen")
+}
+
+func TestSortDevicesAndSSHConnectTimeout(t *testing.T) {
+	in := []Device{
+		{Name: "off1", State: "offline"},
+		{Name: "unk1", State: "unknown"},
+		{Name: "on1", State: "online"},
+		{Name: "off2", State: "offline"},
+		{Name: "on2", State: "online"},
+	}
+	got := sortDevicesOnlineFirst(in)
+	want := []Device{
+		{Name: "on1", State: "online"},
+		{Name: "on2", State: "online"},
+		{Name: "unk1", State: "unknown"},
+		{Name: "off1", State: "offline"},
+		{Name: "off2", State: "offline"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sortDevicesOnlineFirst = %+v, want %+v", got, want)
+	}
+
+	c1 := buildSSHConnectCommand([]string{"ssh", "-t"}, "srv")
+	if !strings.Contains(strings.Join(c1.Args, " "), "-o ConnectTimeout=10 srv") {
+		t.Fatalf("expected ConnectTimeout=10 in ssh args: %+v", c1.Args)
+	}
+	c2 := buildSSHConnectCommand([]string{"ssh", "-t", "-o", "ConnectTimeout=5"}, "srv")
+	if strings.Count(strings.Join(c2.Args, " "), "ConnectTimeout") != 1 {
+		t.Fatalf("duplicated ConnectTimeout: %+v", c2.Args)
+	}
+	c3 := buildSSHConnectCommand([]string{"custom-connect", "-d"}, "srv")
+	if strings.Contains(strings.Join(c3.Args, " "), "ConnectTimeout") {
+		t.Fatalf("non-ssh command should not get ConnectTimeout: %+v", c3.Args)
+	}
+}
+
+func TestCtrlCDuringConnectingDoesNotKillPane(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "russhtviewer")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	hangScript := filepath.Join(tmpDir, "hang-connect.sh")
+	if err := os.WriteFile(hangScript, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write hang script: %v", err)
+	}
+	devScript := filepath.Join(tmpDir, "devs.sh")
+	if err := os.WriteFile(devScript, []byte("#!/bin/sh\nprintf '[{\"name\":\"offline-box\",\"state\":\"offline\"}]'\n"), 0o755); err != nil {
+		t.Fatalf("write devs script: %v", err)
+	}
+	cfgDir := filepath.Join(tmpDir, "config", "russhtviewer")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	cfgBody := fmt.Sprintf("connect = %s\ndevices = %s\n", hangScript, devScript)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte(cfgBody), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	socket := fmt.Sprintf("russhtviewer-hang-test-%d", os.Getpid())
+	tm := &tmuxClient{socket: socket}
+	t.Cleanup(func() { _, _ = tm.run("kill-server") })
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build failed: %v", err)
+	}
+	if code := tm.selectDevice(bin, "offline-box"); code != 0 {
+		t.Fatalf("selectDevice offline-box returned %d", code)
+	}
+	_, viewPane, _, err := tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout: %v", err)
+	}
+	// Wait for "connecting to offline-box..." line.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if out, _ := tm.run("capture-pane", "-p", "-t", viewPane.id); strings.Contains(out, "connecting to offline-box") {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	// Send Ctrl-C while hang-connect.sh is running: child aborts, pane stays alive
+	// (NOT "Pane is dead") and displays the clean reconnect prompt.
+	if _, err := tm.run("send-keys", "-t", viewPane.id, "C-c"); err != nil {
+		t.Fatalf("send C-c: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	var capOut string
+	for time.Now().Before(deadline) {
+		capOut, _ = tm.run("capture-pane", "-p", "-t", viewPane.id)
+		if strings.Contains(capOut, "[offline-box: disconnected") {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !strings.Contains(capOut, "[offline-box: disconnected") {
+		t.Fatalf("expected clean disconnect prompt after Ctrl-C, got:\n%s", capOut)
+	}
+	if strings.Contains(capOut, "Pane is dead") {
+		t.Fatalf("pane died on Ctrl-C during connect:\n%s", capOut)
+	}
+	_, viewAfter, _, err := tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout after Ctrl-C: %v", err)
+	}
+	if viewAfter.dead {
+		t.Fatal("view pane marked dead after Ctrl-C during connect")
+	}
 }

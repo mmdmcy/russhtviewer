@@ -200,6 +200,30 @@ func loadDevices(s Settings) ([]Device, error) {
 	return parseSSHConfig(string(data)), nil
 }
 
+// sortDevicesOnlineFirst orders online devices before unknown and offline
+// devices while preserving each group's original order.
+func sortDevicesOnlineFirst(list []Device) []Device {
+	rank := func(state string) int {
+		switch state {
+		case "online":
+			return 0
+		case "offline":
+			return 2
+		default:
+			return 1
+		}
+	}
+	out := make([]Device, 0, len(list))
+	for targetRank := 0; targetRank <= 2; targetRank++ {
+		for _, d := range list {
+			if rank(d.State) == targetRank {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
 func encodeDevices(list []Device) string {
 	parts := make([]string, 0, len(list))
 	for _, d := range list {

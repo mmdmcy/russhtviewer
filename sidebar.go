@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -175,7 +177,7 @@ func renderSidebar(list []Device, current string, cursor, scroll, height int, lo
 	if hasError {
 		fmt.Fprintf(&b, "\x1b[31m! %s\x1b[0m\r\n", truncateRunes(errMsg, sidebarWidth-3))
 	}
-	b.WriteString("\r\n\x1b[2m ↑↓/1-9+↵ ^] menu\r\n d desk r ref q quit\x1b[0m")
+	b.WriteString("\r\n\x1b[2m ↑↓+↵ 1-9 ^] menu\r\n d desk r ref q quit\x1b[0m")
 	return b.String()
 }
 
@@ -378,16 +380,33 @@ func runSidebar() int {
 	keys := make(chan uiKey, 32)
 	go readKeys(keys)
 
+	type refreshResult struct {
+		devices []Device
+		err     error
+	}
+
 	here := Device{Name: "here", State: "online"}
 	list := []Device{here}
 	errMsg := ""
 	cursor := 0
 	scroll := 0
-	stale := true
+	loading := false
+	refreshCh := make(chan refreshResult, 1)
 	lastRender := ""
 	lastRefresh := time.Time{}
 
-	draw := func(loading bool) {
+	startRefresh := func() {
+		if loading {
+			return
+		}
+		loading = true
+		go func() {
+			found, err := loadDevices(s)
+			refreshCh <- refreshResult{devices: found, err: err}
+		}()
+	}
+
+	draw := func() {
 		current := t.option("@russh_current")
 		height := t.sidebarHeight()
 		if rawScroll, err := strconv.Atoi(t.option("@russh_scroll")); err == nil {
@@ -417,38 +436,38 @@ func runSidebar() int {
 		}
 	}
 
+	t.setOption("@russh_list", encodeDevices(list))
+	startRefresh()
+
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for {
-		if stale {
-			draw(true)
-			found, err := loadDevices(s)
-			if err != nil {
-				errMsg = err.Error()
+		draw()
+
+		select {
+		case res := <-refreshCh:
+			loading = false
+			if res.err != nil {
+				errMsg = res.err.Error()
 				// Keep previous reachable entries rather than wiping the sidebar.
 				if len(list) == 0 {
 					list = []Device{here}
 				}
 			} else {
 				errMsg = ""
-				list = make([]Device, 0, len(found)+1)
+				ordered := sortDevicesOnlineFirst(res.devices)
+				list = make([]Device, 0, len(ordered)+1)
 				list = append(list, here)
-				list = append(list, found...)
+				list = append(list, ordered...)
 			}
 			t.setOption("@russh_list", encodeDevices(list))
 			t.setOption("@russh_error", errMsg)
 			if cur := t.option("@russh_current"); cur != "" {
 				syncCursorToCurrent(cur)
 			}
-			stale = false
 			lastRefresh = time.Now()
 			lastRender = ""
-		}
-
-		draw(false)
-
-		select {
 		case k, ok := <-keys:
 			if !ok {
 				return 0
@@ -510,7 +529,7 @@ func runSidebar() int {
 					_, _ = t.run("kill-session", "-t", exactSession())
 					return 0
 				case 'r':
-					stale = true
+					startRefresh()
 				case 'k':
 					if cursor > 0 {
 						cursor--
@@ -552,8 +571,8 @@ func runSidebar() int {
 				syncCursorToCurrent(cur)
 			}
 		case <-ticker.C:
-			if time.Since(lastRefresh) >= refreshInterval {
-				stale = true
+			if !loading && !lastRefresh.IsZero() && time.Since(lastRefresh) >= refreshInterval {
+				startRefresh()
 			}
 		}
 	}
@@ -589,10 +608,44 @@ func runWelcome() int {
 	}
 }
 
+// buildSSHConnectCommand returns a connect command for device, adding a
+// bounded ConnectTimeout for plain ssh commands that do not already specify one
+// so offline hosts fail quickly instead of hanging on a blank pane for ~75s.
+func buildSSHConnectCommand(words []string, device string) *exec.Cmd {
+	if len(words) == 0 {
+		return exec.Command(resolveProgram("ssh"), "-t", "-o", "ConnectTimeout=10", device)
+	}
+	if filepath.Base(words[0]) == "ssh" {
+		hasTimeout := false
+		for _, w := range words[1:] {
+			if strings.Contains(strings.ToLower(w), "connecttimeout") {
+				hasTimeout = true
+				break
+			}
+		}
+		if !hasTimeout {
+			patched := make([]string, 0, len(words)+2)
+			patched = append(patched, words[0])
+			patched = append(patched, words[1:]...)
+			patched = append(patched, "-o", "ConnectTimeout=10")
+			return buildCommand(patched, device)
+		}
+	}
+	return buildCommand(words, device)
+}
+
 func connectDevice(device string, inViewer bool) int {
 	if !plain(device) {
 		fmt.Fprintf(os.Stderr, "not a device name: %s\n", device)
 		return 2
+	}
+	// Trap SIGINT in the viewer wrapper (NOT signal.Ignore, which children inherit
+	// across exec!) so Ctrl-C during a hanging SSH handshake interrupts only the
+	// child command and never kills __connect with tmux "Pane is dead".
+	if inViewer {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
 	}
 	s := loadSettings()
 	for {
@@ -603,10 +656,11 @@ func connectDevice(device string, inViewer bool) int {
 				shell = "/bin/sh"
 			}
 			cmd = exec.Command(shell, "-l")
-		} else if c := buildCommand(s.Connect, device); c != nil {
-			cmd = c
 		} else {
-			cmd = exec.Command("ssh", "-t", device)
+			if inViewer {
+				fmt.Fprintf(os.Stderr, "\x1b[2mconnecting to %s...\x1b[0m\r\n", device)
+			}
+			cmd = buildSSHConnectCommand(s.Connect, device)
 		}
 		cmd.Env = stripTmuxEnv(os.Environ())
 		cmd.Stdin = os.Stdin
@@ -628,7 +682,7 @@ func connectDevice(device string, inViewer bool) int {
 		if code != 0 {
 			suffix = " with an error"
 		}
-		fmt.Printf("\r\n[%s: disconnected%s] Enter to reconnect, Ctrl-] or click left for sidebar\r\n", device, suffix)
+		fmt.Printf("\r\n[%s: disconnected%s]\r\nEnter reconnect · Ctrl-] sidebar\r\n", device, suffix)
 		setRawTTY()
 		var buf [1]byte
 		reconnect := false
@@ -658,6 +712,9 @@ func runDesktop(device string) int {
 		fmt.Fprintf(os.Stderr, "not a device name: %s\n", device)
 		return 2
 	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
 	s := loadSettings()
 	cmd := buildCommand(s.Desktop, device)
 	if cmd == nil {
@@ -676,7 +733,7 @@ func runDesktop(device string) int {
 			code = 127
 		}
 	}
-	fmt.Printf("\r\n[%s desktop: closed] Ctrl-] or click left for sidebar\r\n", device)
+	fmt.Printf("\r\n[%s desktop: closed]\r\nCtrl-] or click left for sidebar\r\n", device)
 	setRawTTY()
 	defer restoreTTY()
 	buf := make([]byte, 32)

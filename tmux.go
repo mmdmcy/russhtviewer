@@ -321,7 +321,7 @@ func (t *tmuxClient) build(exe string) error {
 		"bind-key", "-T", "russh", "WheelUpPane",
 		"if-shell", "-F", isSidebar,
 		wheelUpCmd,
-		"if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'copy-mode -e -t = ; send-keys -M'",
+		"if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'copy-mode -e -t = ; send-keys -t = -X -N 3 scroll-up'",
 	)
 	mustBind(
 		"bind-key", "-T", "russh", "WheelDownPane",
@@ -434,9 +434,13 @@ func (t *tmuxClient) swapIntoView(exe string, devKey string, subcmd string, arg 
 	if _, err := t.run("swap-pane", "-d", "-s", swapPaneID, "-t", activeView.id); err != nil {
 		return fmt.Errorf("could not switch pane to %s: %w", devKey, err)
 	}
-	// Discard the initial welcome pane once the first real pane replaces it.
+	// Discard the initial welcome pane once the first real pane replaces it;
+	// otherwise rename the background window holding the parked pane so window
+	// names stay accurate.
 	if activeView.dev == "" {
 		_, _ = t.run("kill-pane", "-t", activeView.id)
+	} else {
+		_, _ = t.run("rename-window", "-t", activeView.id, sanitizeWindowName(activeView.dev))
 	}
 	_, _ = t.run("resize-pane", "-t", sidebar.id, "-x", strconv.Itoa(sidebarWidth))
 	t.setOption("@russh_view", swapPaneID)

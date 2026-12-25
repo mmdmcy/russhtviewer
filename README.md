@@ -1,29 +1,34 @@
 # Russht Viewer
 
-A tmux window with your devices in a sidebar and one device's shell beside it. Click a device to switch the shell; each device's session keeps running in the background.
+A tmux window with your devices in a sidebar and one device's shell beside it. Click a device to switch the shell; each device keeps its own live shell running in a hidden tmux window, so switching back is instant.
 
 It uses plain SSH. It runs no agent, stores no token and opens no port.
 
 
 ## Layout
 
-- `src/main.rs`: The whole program: the viewer, the sidebar, the connection, the settings reader and the unit tests.
-- `docs/architecture.md`: The three parts (viewer, sidebar, connection) and where the state lives.
-- `SECURITY.md`: The security notes: the program adds no access of its own.
-- `Cargo.toml`, `Cargo.lock`: The package. It has no dependencies.
-- `.env.example`: Placeholder settings for a fleet service. Not read by the program.
+- `main.go`: CLI entry point (`devices`, `connect`, version and help) and internal subcommands.
+- `config.go`: Read-only settings loader, program lookup, device name validation and `TMUX` env stripping.
+- `devices.go`: JSON device parsing (`machines`, `devices`, or top-level array), `~/.ssh/config` fallback and error reporting.
+- `tmux.go`: Viewer session setup, mouse/scroll/drag bindings and persistent `swap-pane` switching.
+- `sidebar.go`: Scrollable sidebar UI, keyboard navigation, refresh loop and device/desktop runners.
+- `wake_unix.go`, `wake_other.go`: Instant sidebar wakeup (`SIGUSR1` on Unix, no-op stub on Windows).
+- `main_test.go`: Unit tests and isolated tmux integration tests.
+- `docs/architecture.md`: How the viewer, sidebar and persistent panes fit together.
+- `SECURITY.md`: Security notes: the program adds no access of its own.
+- `go.mod`: Go 1.24 module with zero external dependencies.
 
 
 ## Status
 
-| Check                                  | Linux | macOS | Windows |
-|----------------------------------------|-------|-------|---------|
-| `cargo test --locked` (5 tests)        | Y     | N     | N       |
-| `cargo clippy --locked`, no warnings   | Y     | N     | N       |
-| `cargo fmt --check`                    | Y     | N     | N       |
-| `russhtviewer` opened in tmux, by hand | N     | N     | N       |
+| Check                                          | Linux | macOS | Windows |
+|------------------------------------------------|-------|-------|---------|
+| `go vet ./...`                                 | Y     | Y*    | N       |
+| `go test -race -v -count=1 ./...`              | Y     | N     | N       |
+| Isolated tmux integration tests                | Y     | N     | N       |
+| Cross-compile (`CGO_ENABLED=0`)                | Y     | Y     | Y       |
 
-N: not run there, or the check fails. The unit tests cover the device list, the settings and the command lines; the sidebar and the tmux panes were not run.
+`*` Cross-vetted with `GOOS=darwin GOARCH=arm64 go vet ./...`. Needs `tmux` at run time (Linux, macOS, WSL).
 
 
 ## Settings
@@ -31,18 +36,26 @@ N: not run there, or the check fails. The unit tests cover the device list, the 
 The settings file is `~/.config/russhtviewer/config`, or `$XDG_CONFIG_HOME/russhtviewer/config`. Each line sets one command, as `key = command words`. The file is read and never written.
 
 ```
-devices = COMMAND   # prints the devices as JSON: objects with "name" (or "id") and an optional "state"
+devices = COMMAND   # prints devices as JSON (machines, devices, or top-level array)
 connect = COMMAND   # opens a shell on a device; the device's name follows the words
 desktop = COMMAND   # opens a device's desktop; the name follows the words
 ```
 
+Supported JSON formats from `devices`:
+
+- `{"machines": [{"id": "host", "offline": ""}]}` (preferred when non-empty; non-empty `offline` marks it offline)
+- `{"devices": [{"id": "host", "state": "online"}]}`
+- `[{"name": "host", "state": "online"}]`
+
+If the `devices` command fails or returns invalid JSON, `russhtviewer devices` exits non-zero with the error on stderr, and the sidebar displays a warning line instead of going blank.
+
 A key left out falls back:
 
-- `devices`: the `Host` entries in `~/.ssh/config`.
+- `devices`: the `Host` entries in `~/.ssh/config` (skipping wildcards and `User git` entries).
 - `connect`: `ssh -t DEVICE`.
 - `desktop`: no desktop key.
 
-A device name may hold letters, digits and `-_.@`, and must not start with `-`. Other names are refused before they reach a command line.
+A device name may hold letters, digits and `-_.@`, must not start with `-`, and is at most 64 bytes. Other names are refused before they reach a command line.
 
 
 ## Use
@@ -55,28 +68,27 @@ russhtviewer connect DEVICE     # one device's shell in this terminal, without t
 
 In the sidebar:
 
-| Key | Does |
-|-----|------|
-| click, or `1`-`9` | Switches the right pane to that device. |
-| `d` | Opens the current device's desktop, when `desktop` is set. |
-| `r` | Checks reachability again. The sidebar also checks every minute. |
-| `q` | Closes the viewer. |
+| Input | Does |
+|-------|------|
+| click, `1`-`9`, or `Up`/`Down`/`j`/`k` + `Enter` | Switches the right pane to that device (keeping other shells alive in the background). |
+| mouse wheel, `PgUp`/`PgDn` | Scrolls the sidebar list when there are more devices than rows. |
+| `d` | Opens the current device's desktop in its own pane (when `desktop` is set). |
+| `r` | Refreshes the device list. The sidebar also refreshes every minute. |
+| `q` | Closes the viewer (only when the sidebar pane is focused). |
 
-Every other key goes to the shell on the right.
+In the view pane, every keyboard key (including `Ctrl-b`) passes straight through to the shell so nested `tmux` sessions work normally. `TMUX` and `TMUX_PANE` are stripped from spawned view shells so nested multiplexers never hijack the viewer. Mouse wheel scrolls history (entering `copy-mode -e` automatically), drag selects and copies, and `Esc` or `C-c` exits copy-mode cleanly.
 
 
 ## Build
 
-Rust 1.85 or newer. The program uses only the standard library.
+Go 1.24 or newer. Zero third-party dependencies.
 
 ```sh
-cargo build --release
-cargo test --locked
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o russhtviewer .
+go test -race -v -count=1 ./...
 ```
 
-The binary is `target/release/russhtviewer`. Needs `tmux` at run time, and SSH access to the devices. Runs on Linux, macOS and WSL. There is no native Windows build.
-
-Version 0.1 had its own agents, registry and shared token. That code is kept at the git tag `agent-era`. Version 0.2 replaced it with SSH.
+Version 0.1 had its own agents, registry and shared token (git tag `agent-era`). Version 0.2 replaced it with plain SSH. Version 0.5 rewrote the single binary in zero-dependency Go with persistent per-device panes, full mouse scroll and drag-select, `TMUX` stripping, rich JSON device parsing, visible errors, and scrollable keyboard navigation.
 
 
 ## License

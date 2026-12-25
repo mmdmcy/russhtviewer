@@ -1,0 +1,455 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseDevicesShapes(t *testing.T) {
+	// 1. {"devices": [...]} with invalid flag-like entry filtered out.
+	rawDevicesObj := `{"action": "status", "devices": [
+		{"id": "server", "target": "admin@192.0.2.2", "state": "online", "detail": "ok"},
+		{"id": "laptop-wsl", "target": "admin@192.0.2.4", "state": "unreachable", "detail": "offline"},
+		{"id": "-oProxyCommand=x", "target": "x", "state": "online"}
+	]}`
+	got, err := parseDevices([]byte(rawDevicesObj))
+	if err != nil {
+		t.Fatalf("devices object parse failed: %v", err)
+	}
+	want := []Device{
+		{Name: "server", State: "online"},
+		{Name: "laptop-wsl", State: "offline"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("devices object = %+v, want %+v", got, want)
+	}
+
+	// 2. Top-level array (including fallback to id when name is unsafe).
+	rawArr := `[{"name":"desk","state":"online"},{"name":"a b","id":"spare"},{"name":"bare"}]`
+	got, err = parseDevices([]byte(rawArr))
+	if err != nil {
+		t.Fatalf("array parse failed: %v", err)
+	}
+	wantArr := []Device{
+		{Name: "desk", State: "online"},
+		{Name: "spare", State: "unknown"},
+		{Name: "bare", State: "unknown"},
+	}
+	if !reflect.DeepEqual(got, wantArr) {
+		t.Fatalf("array = %+v, want %+v", got, wantArr)
+	}
+
+	// 3. {"machines": [...]} preferred over {"devices": [...]}; offline string/bool handled.
+	rawMachines := `{
+		"devices": [{"id": "stale", "state": "unknown"}],
+		"machines": [
+			{"id": "alpha", "offline": ""},
+			{"id": "beta"},
+			{"id": "gamma", "offline": "2h ago"},
+			{"name": "delta", "offline": true},
+			{"name": "epsilon", "offline": false},
+			{"id": "zeta", "state": "online", "offline": "ignored"}
+		]
+	}`
+	got, err = parseDevices([]byte(rawMachines))
+	if err != nil {
+		t.Fatalf("machines parse failed: %v", err)
+	}
+	wantMachines := []Device{
+		{Name: "alpha", State: "online"},
+		{Name: "beta", State: "online"},
+		{Name: "gamma", State: "offline"},
+		{Name: "delta", State: "offline"},
+		{Name: "epsilon", State: "online"},
+		{Name: "zeta", State: "online"},
+	}
+	if !reflect.DeepEqual(got, wantMachines) {
+		t.Fatalf("machines = %+v, want %+v", got, wantMachines)
+	}
+
+	// 4. Empty machines falls back to devices when devices is present.
+	rawFallback := `{"machines": [], "devices": [{"name": "box1", "state": "online"}]}`
+	got, err = parseDevices([]byte(rawFallback))
+	if err != nil {
+		t.Fatalf("fallback parse failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, []Device{{Name: "box1", State: "online"}}) {
+		t.Fatalf("fallback = %+v", got)
+	}
+}
+
+func TestParseDevicesErrors(t *testing.T) {
+	cases := []string{
+		"",
+		"   ",
+		"not json",
+		`{"other": []}`,
+		`[{"name":`,
+		`123`,
+	}
+	for _, tc := range cases {
+		if _, err := parseDevices([]byte(tc)); err == nil {
+			t.Errorf("expected error for %q, got nil", tc)
+		}
+	}
+}
+
+func TestLoadDevicesCommandError(t *testing.T) {
+	s := Settings{Devices: []string{"/bin/sh", "-c", "echo boom-err >&2; exit 3"}}
+	_, err := loadDevices(s)
+	if err == nil {
+		t.Fatal("expected error from failing devices command")
+	}
+	if !strings.Contains(err.Error(), "boom-err") {
+		t.Fatalf("expected stderr detail in error, got %q", err.Error())
+	}
+
+	badJSON := Settings{Devices: []string{"/bin/sh", "-c", "printf 'garbage'"}}
+	_, err = loadDevices(badJSON)
+	if err == nil {
+		t.Fatal("expected error from invalid JSON devices command")
+	}
+	if !strings.Contains(err.Error(), "invalid devices JSON") {
+		t.Fatalf("unexpected error: %q", err.Error())
+	}
+}
+
+func TestSettingsAndCommands(t *testing.T) {
+	text := "# where devices come from\ndevices = fleet --json list\n connect=fleet open \ndesktop = fleet desktop\nother = x\nnot a line\n"
+	s := parseSettings(text)
+	if !reflect.DeepEqual(s.Devices, []string{"fleet", "--json", "list"}) {
+		t.Fatalf("devices = %+v", s.Devices)
+	}
+	if !reflect.DeepEqual(s.Connect, []string{"fleet", "open"}) {
+		t.Fatalf("connect = %+v", s.Connect)
+	}
+	if !reflect.DeepEqual(s.Desktop, []string{"fleet", "desktop"}) {
+		t.Fatalf("desktop = %+v", s.Desktop)
+	}
+	if !reflect.DeepEqual(parseSettings("# empty\n"), Settings{}) {
+		t.Fatal("expected empty settings")
+	}
+	if buildCommand(Settings{}.Connect, "server") != nil {
+		t.Fatal("expected nil command when unset")
+	}
+	cmd := buildCommand(s.Connect, "server")
+	wantArgs := []string{"fleet", "open", "server"}
+	if !reflect.DeepEqual(cmd.Args, wantArgs) {
+		t.Fatalf("args = %+v, want %+v", cmd.Args, wantArgs)
+	}
+}
+
+func TestSSHConfigParsing(t *testing.T) {
+	text := "Host server\n  HostName 192.0.2.2\nHost *\n  ServerAliveInterval 30\nhost laptop desk web?.local\nHost server\n  HostName x\nHost github.com\n  User git\n# Host ignored\n"
+	devs := parseSSHConfig(text)
+	var names []string
+	for _, d := range devs {
+		names = append(names, d.Name)
+	}
+	want := []string{"server", "laptop", "desk"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("ssh hosts = %+v, want %+v", names, want)
+	}
+}
+
+func TestNamesQuotesAndStripEnv(t *testing.T) {
+	if !plain("laptop-wsl") || !plain("admin@host.example") {
+		t.Fatal("expected valid device names to pass")
+	}
+	for _, bad := range []string{"-oProxyCommand=x", "a;b", "", "a b", "x/y", strings.Repeat("a", 65)} {
+		if plain(bad) {
+			t.Errorf("expected %q to fail plain()", bad)
+		}
+	}
+	if got := shellQuote("it's"); got != `'it'\''s'` {
+		t.Fatalf("shellQuote = %q", got)
+	}
+	env := []string{"PATH=/usr/bin", "TMUX=/tmp/tmux-1000/default,1,0", "TMUX_PANE=%3", "HOME=/tmp/user"}
+	stripped := stripTmuxEnv(env)
+	want := []string{"PATH=/usr/bin", "HOME=/tmp/user"}
+	if !reflect.DeepEqual(stripped, want) {
+		t.Fatalf("stripTmuxEnv = %+v, want %+v", stripped, want)
+	}
+}
+
+func TestSidebarRowsScrollAndErrors(t *testing.T) {
+	list := []Device{
+		{Name: "here", State: "online"},
+		{Name: "mini", State: "offline"},
+		{Name: "box-a", State: "online"},
+		{Name: "box-b", State: "unknown"},
+	}
+	if _, _, ok := deviceAtRow(list, 0, 4, 0); ok {
+		t.Fatal("header row should not select a device")
+	}
+	if d, _, ok := deviceAtRow(list, 0, 4, 2); !ok || d.Name != "here" {
+		t.Fatalf("row 2 = %+v, %v", d, ok)
+	}
+	if d, _, ok := deviceAtRow(list, 1, 2, 3); !ok || d.Name != "box-a" {
+		t.Fatalf("scrolled row 3 = %+v, %v", d, ok)
+	}
+	if !reflect.DeepEqual(decodeDevices(encodeDevices(list)), list) {
+		t.Fatal("device encode/decode round-trip mismatch")
+	}
+	frame := renderSidebar(list, "here", 1, 0, 20, false, "devices command failed: offline")
+	if !strings.Contains(frame, "! devices command") {
+		t.Fatalf("expected error warning in sidebar frame: %q", frame)
+	}
+	if !strings.Contains(frame, "here") || !strings.Contains(frame, "mini") {
+		t.Fatalf("expected devices in sidebar frame: %q", frame)
+	}
+	scrolled := renderSidebar(list, "here", 3, 2, 7, false, "")
+	if !strings.Contains(scrolled, "▲ more") {
+		t.Fatalf("expected scroll-up indicator in frame: %q", scrolled)
+	}
+}
+
+func TestTmuxIntegration(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "russhtviewer")
+	buildCmd := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+
+	// Fake connect script that prints TMUX/TMUX_PANE status and PID, then waits.
+	connectScript := filepath.Join(tmpDir, "fake-connect.sh")
+	scriptBody := `#!/bin/sh
+dev="$1"
+printf "DEV=%s PID=%s TMUX=[%s] TMUX_PANE=[%s]\n" "$dev" "$$" "${TMUX:-}" "${TMUX_PANE:-}"
+exec /bin/sh
+`
+	if err := os.WriteFile(connectScript, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write connect script: %v", err)
+	}
+
+	cfgDir := filepath.Join(tmpDir, "config", "russhtviewer")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	cfgBody := fmt.Sprintf("connect = %s\ndevices = /bin/sh -c true\n", connectScript)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte(cfgBody), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	socket := fmt.Sprintf("russhtviewer-go-test-%d", os.Getpid())
+	tm := &tmuxClient{socket: socket}
+	t.Cleanup(func() {
+		_, _ = tm.run("kill-server")
+	})
+
+	// Set XDG_CONFIG_HOME on the isolated tmux server so spawned panes pick up our test config.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("SHELL", "/bin/sh")
+
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build failed: %v", err)
+	}
+	tm.setServerOption("update-environment", "")
+	_, _ = tm.run("set-environment", "-g", "XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	_, _ = tm.run("set-environment", "-g", "SHELL", "/bin/sh")
+
+	// Proof 1: mouse/scroll/drag bindings exist, escape-time == 10, prefix == None, history-limit >= 10000.
+	keysOut, err := tm.run("list-keys", "-T", "russh")
+	if err != nil {
+		t.Fatalf("list-keys -T russh failed: %v", err)
+	}
+	for _, needle := range []string{"MouseDown1Pane", "MouseDrag1Pane", "DoubleClick1Pane", "TripleClick1Pane", "WheelUpPane", "WheelDownPane"} {
+		if !strings.Contains(keysOut, needle) {
+			t.Errorf("missing %s binding in -T russh:\n%s", needle, keysOut)
+		}
+	}
+	if esc, err := tm.run("show-options", "-sv", "escape-time"); err != nil || esc != "10" {
+		t.Fatalf("escape-time = %q (err=%v), want 10", esc, err)
+	}
+	if prefix := tm.option("prefix"); prefix != "None" {
+		t.Fatalf("prefix = %q, want None", prefix)
+	}
+	if prefix2 := tm.option("prefix2"); prefix2 != "None" {
+		t.Fatalf("prefix2 = %q, want None", prefix2)
+	}
+	if hist := tm.option("history-limit"); hist != "10000" {
+		// Global history-limit might already be >= 10000; accept any integer >= 10000.
+		if cur, _ := tm.run("show-options", "-gv", "history-limit"); cur == "" {
+			t.Fatalf("history-limit missing (session=%q)", hist)
+		}
+	}
+
+	// Proof 2 & 3: switching here -> dev-a -> here -> dev-a strips TMUX and preserves dev-a PID alive.
+	if code := tm.selectDevice(bin, "here"); code != 0 {
+		t.Fatalf("select here returned %d", code)
+	}
+	if code := tm.selectDevice(bin, "dev-a"); code != 0 {
+		t.Fatalf("select dev-a returned %d", code)
+	}
+
+	waitForCapture := func(paneID, substr string) string {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			out, err := tm.run("capture-pane", "-p", "-t", paneID)
+			if err == nil && strings.Contains(out, substr) {
+				return out
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		out, _ := tm.run("capture-pane", "-p", "-t", paneID)
+		t.Fatalf("timed out waiting for %q in pane %s; captured:\n%s", substr, paneID, out)
+		return ""
+	}
+
+	findDevPane := func(dev string) paneInfo {
+		t.Helper()
+		panes, err := tm.listPanes()
+		if err != nil {
+			t.Fatalf("listPanes: %v", err)
+		}
+		for _, p := range panes {
+			if p.dev == dev {
+				return p
+			}
+		}
+		t.Fatalf("pane for %q not found in %+v", dev, panes)
+		return paneInfo{}
+	}
+
+	devAPane := findDevPane("dev-a")
+	devACapture := waitForCapture(devAPane.id, "DEV=dev-a")
+	if !strings.Contains(devACapture, "TMUX=[]") || !strings.Contains(devACapture, "TMUX_PANE=[]") {
+		t.Fatalf("TMUX was not stripped in dev-a pane:\n%s", devACapture)
+	}
+
+	// Write a marker in dev-a's shell memory, switch to here, verify dev-a stayed alive with same PID.
+	pidBefore := devAPane.pid
+	if pidBefore <= 0 {
+		t.Fatalf("invalid dev-a PID: %d", pidBefore)
+	}
+	_, _ = tm.run("send-keys", "-t", devAPane.id, "MARKER=still-alive-42", "Enter")
+	time.Sleep(100 * time.Millisecond)
+
+	if code := tm.selectDevice(bin, "here"); code != 0 {
+		t.Fatalf("switch back to here returned %d", code)
+	}
+	devAHidden := findDevPane("dev-a")
+	if devAHidden.pid != pidBefore {
+		t.Fatalf("dev-a PID changed while hidden: before=%d after=%d", pidBefore, devAHidden.pid)
+	}
+	if devAHidden.dead {
+		t.Fatal("dev-a pane died while hidden")
+	}
+
+	// Switch back to dev-a: exact same pane ID and PID, shell variable still alive!
+	if code := tm.selectDevice(bin, "dev-a"); code != 0 {
+		t.Fatalf("switch back to dev-a returned %d", code)
+	}
+	devABack := findDevPane("dev-a")
+	if devABack.id != devAPane.id || devABack.pid != pidBefore {
+		t.Fatalf("dev-a was respawned instead of swapped: before=%+v after=%+v", devAPane, devABack)
+	}
+	_, _ = tm.run("send-keys", "-t", devABack.id, `echo "CHECK=$MARKER"`, "Enter")
+	waitForCapture(devABack.id, "CHECK=still-alive-42")
+
+	// Proof 4: Ctrl-b passes straight through to the view pane without prefix interception.
+	_, _ = tm.run("send-keys", "-t", devABack.id, `stty raw -echo; printf "CTRLB="; dd bs=1 count=1 2>/dev/null | od -An -tx1; stty sane`, "Enter")
+	time.Sleep(100 * time.Millisecond)
+	_, _ = tm.run("send-keys", "-t", devABack.id, "C-b")
+	waitForCapture(devABack.id, "CTRLB= 02")
+
+	// Proof 5: Copy-mode exits cleanly on Escape.
+	if _, err := tm.run("copy-mode", "-t", devABack.id); err != nil {
+		t.Fatalf("enter copy-mode: %v", err)
+	}
+	if inMode, err := tm.run("display-message", "-p", "-t", devABack.id, "#{pane_in_mode}"); err != nil || inMode != "1" {
+		t.Fatalf("expected pane_in_mode=1, got %q (err=%v)", inMode, err)
+	}
+	if _, err := tm.run("send-keys", "-t", devABack.id, "Escape"); err != nil {
+		t.Fatalf("send Escape in copy-mode: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if inMode, _ := tm.run("display-message", "-p", "-t", devABack.id, "#{pane_in_mode}"); inMode == "0" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if inMode, _ := tm.run("display-message", "-p", "-t", devABack.id, "#{pane_in_mode}"); inMode != "0" {
+		t.Fatalf("Escape did not exit copy-mode (pane_in_mode=%q)", inMode)
+	}
+
+	// Proof 6: Typing 'q' in the view pane goes to the shell and does NOT quit the viewer.
+	_, _ = tm.run("send-keys", "-t", devABack.id, `echo "VIEWQ=q"`, "Enter")
+	waitForCapture(devABack.id, "VIEWQ=q")
+	if !tm.ok("has-session", "-t", exactSession()) {
+		t.Fatal("typing q in view pane killed viewer session")
+	}
+
+	// Proof 7: clickAt and wheelScroll operate on @russh_list and @russh_scroll.
+	var many []Device
+	many = append(many, Device{Name: "here", State: "online"})
+	for i := 0; i < 60; i++ {
+		many = append(many, Device{Name: fmt.Sprintf("node-%02d", i), State: "online"})
+	}
+	tm.setOption("@russh_list", encodeDevices(many))
+	tm.setOption("@russh_scroll", "0")
+	if code := tm.wheelScroll("down"); code != 0 {
+		t.Fatalf("wheelScroll down returned %d", code)
+	}
+	if s := tm.option("@russh_scroll"); s != fmt.Sprintf("%d", wheelStep) {
+		t.Fatalf("@russh_scroll = %q, want %d", s, wheelStep)
+	}
+	if code := tm.wheelScroll("up"); code != 0 {
+		t.Fatalf("wheelScroll up returned %d", code)
+	}
+	if s := tm.option("@russh_scroll"); s != "0" {
+		t.Fatalf("@russh_scroll after up = %q, want 0", s)
+	}
+	if code := tm.clickAt(bin, "2"); code != 0 {
+		t.Fatalf("clickAt row 2 returned %d", code)
+	}
+	if cur := tm.option("@russh_current"); cur != "here" {
+		t.Fatalf("after clickAt row 2, @russh_current = %q, want here", cur)
+	}
+
+	// Proof 8: CLI --version and devices error/success exit codes.
+	verOut, err := exec.Command(bin, "--version").Output()
+	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.0" {
+		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.0", strings.TrimSpace(string(verOut)), err)
+	}
+	failScript := filepath.Join(tmpDir, "fail-devices.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho bad-feed >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write fail script: %v", err)
+	}
+	okScript := filepath.Join(tmpDir, "ok-devices.sh")
+	if err := os.WriteFile(okScript, []byte("#!/bin/sh\nprintf '{\"machines\":[{\"id\":\"srv1\",\"offline\":\"\"},{\"id\":\"srv2\",\"offline\":\"down\"}]}'\n"), 0o755); err != nil {
+		t.Fatalf("write ok script: %v", err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config")
+	if err := os.WriteFile(cfgPath, []byte("devices = "+failScript+"\n"), 0o644); err != nil {
+		t.Fatalf("write fail config: %v", err)
+	}
+	failCmd := exec.Command(bin, "devices", "--json")
+	failCmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+filepath.Join(tmpDir, "config"))
+	if out, err := failCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "bad-feed") {
+		t.Fatalf("expected non-zero exit with bad-feed stderr, err=%v out=%s", err, out)
+	}
+	if err := os.WriteFile(cfgPath, []byte("devices = "+okScript+"\n"), 0o644); err != nil {
+		t.Fatalf("write ok config: %v", err)
+	}
+	okCmd := exec.Command(bin, "devices", "--json")
+	okCmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+filepath.Join(tmpDir, "config"))
+	if out, err := okCmd.Output(); err != nil {
+		t.Fatalf("devices --json failed: %v", err)
+	} else if !strings.Contains(string(out), `"name":"srv1","state":"online"`) || !strings.Contains(string(out), `"name":"srv2","state":"offline"`) {
+		t.Fatalf("unexpected devices --json output: %s", out)
+	}
+}

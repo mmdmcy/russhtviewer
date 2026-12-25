@@ -364,8 +364,8 @@ func (t *tmuxClient) findLayout() (sidebar paneInfo, activeView paneInfo, all []
 	return sidebar, activeView, all, nil
 }
 
-func (t *tmuxClient) wakeSidebar() {
-	pidStr := t.option("@russh_sidebar_pid")
+func (t *tmuxClient) wakeSidebarPID(pidStr string) {
+	pidStr = strings.TrimSpace(pidStr)
 	if pidStr == "" {
 		return
 	}
@@ -374,6 +374,39 @@ func (t *tmuxClient) wakeSidebar() {
 		return
 	}
 	notifySidebar(pid)
+}
+
+func (t *tmuxClient) wakeSidebar() {
+	t.wakeSidebarPID(t.option("@russh_sidebar_pid"))
+}
+
+// sidebarState fetches @russh_current, @russh_scroll, and the sidebar pane's
+// height in a single tmux round-trip instead of 4 sequential forks.
+func (t *tmuxClient) sidebarState(sidebarPaneID string) (current string, scroll int, height int) {
+	height = 24
+	target := strings.TrimSpace(sidebarPaneID)
+	if target == "" {
+		target = sessionTarget()
+	}
+	out, err := t.run("display-message", "-p", "-t", target, "#{@russh_current}\t#{@russh_scroll}\t#{pane_height}")
+	if err != nil {
+		return "", 0, height
+	}
+	parts := strings.Split(out, "\t")
+	if len(parts) >= 1 {
+		current = parts[0]
+	}
+	if len(parts) >= 2 {
+		if v, convErr := strconv.Atoi(strings.TrimSpace(parts[1])); convErr == nil {
+			scroll = v
+		}
+	}
+	if len(parts) >= 3 {
+		if h, convErr := strconv.Atoi(strings.TrimSpace(parts[2])); convErr == nil && h >= 6 {
+			height = h
+		}
+	}
+	return current, scroll, height
 }
 
 func (t *tmuxClient) swapIntoView(exe string, devKey string, subcmd string, arg string, currentLabel string) error {
@@ -399,11 +432,16 @@ func (t *tmuxClient) swapIntoView(exe string, devKey string, subcmd string, arg 
 			}
 			t.setPaneOption(activeView.id, "remain-on-exit", "on")
 		}
+		batch := make([]string, 0, 12)
 		if currentLabel != "" {
-			t.setOption("@russh_current", currentLabel)
+			batch = append(batch, "set-option", "-t", sessionTarget(), "@russh_current", currentLabel, ";")
 		}
-		_, _ = t.run("select-pane", "-t", activeView.id)
-		t.wakeSidebar()
+		batch = append(batch,
+			"select-pane", "-t", activeView.id, ";",
+			"display-message", "-p", "-t", sessionTarget(), "#{@russh_sidebar_pid}",
+		)
+		pidStr, _ := t.run(batch...)
+		t.wakeSidebarPID(pidStr)
 		return nil
 	}
 
@@ -426,29 +464,37 @@ func (t *tmuxClient) swapIntoView(exe string, devKey string, subcmd string, arg 
 		if err != nil {
 			return fmt.Errorf("could not create pane for %s: %w", devKey, err)
 		}
-		t.setPaneOption(swapPaneID, "@russh_role", "view")
-		t.setPaneOption(swapPaneID, "@russh_dev", devKey)
-		t.setPaneOption(swapPaneID, "remain-on-exit", "on")
+		_, _ = t.run(
+			"set-option", "-p", "-t", swapPaneID, "@russh_role", "view", ";",
+			"set-option", "-p", "-t", swapPaneID, "@russh_dev", devKey, ";",
+			"set-option", "-p", "-t", swapPaneID, "remain-on-exit", "on",
+		)
 	}
 
-	if _, err := t.run("swap-pane", "-d", "-s", swapPaneID, "-t", activeView.id); err != nil {
+	// Batch swap, park/discard old pane, keep sidebar width, update options,
+	// focus the new view, and read @russh_sidebar_pid in one tmux call.
+	batch := []string{"swap-pane", "-d", "-s", swapPaneID, "-t", activeView.id, ";"}
+	if activeView.dev == "" {
+		batch = append(batch, "kill-pane", "-t", activeView.id, ";")
+	} else {
+		batch = append(batch, "rename-window", "-t", activeView.id, sanitizeWindowName(activeView.dev), ";")
+	}
+	batch = append(batch,
+		"resize-pane", "-t", sidebar.id, "-x", strconv.Itoa(sidebarWidth), ";",
+		"set-option", "-t", sessionTarget(), "@russh_view", swapPaneID, ";",
+	)
+	if currentLabel != "" {
+		batch = append(batch, "set-option", "-t", sessionTarget(), "@russh_current", currentLabel, ";")
+	}
+	batch = append(batch,
+		"select-pane", "-t", swapPaneID, ";",
+		"display-message", "-p", "-t", sessionTarget(), "#{@russh_sidebar_pid}",
+	)
+	pidStr, err := t.run(batch...)
+	if err != nil {
 		return fmt.Errorf("could not switch pane to %s: %w", devKey, err)
 	}
-	// Discard the initial welcome pane once the first real pane replaces it;
-	// otherwise rename the background window holding the parked pane so window
-	// names stay accurate.
-	if activeView.dev == "" {
-		_, _ = t.run("kill-pane", "-t", activeView.id)
-	} else {
-		_, _ = t.run("rename-window", "-t", activeView.id, sanitizeWindowName(activeView.dev))
-	}
-	_, _ = t.run("resize-pane", "-t", sidebar.id, "-x", strconv.Itoa(sidebarWidth))
-	t.setOption("@russh_view", swapPaneID)
-	if currentLabel != "" {
-		t.setOption("@russh_current", currentLabel)
-	}
-	_, _ = t.run("select-pane", "-t", swapPaneID)
-	t.wakeSidebar()
+	t.wakeSidebarPID(pidStr)
 	return nil
 }
 

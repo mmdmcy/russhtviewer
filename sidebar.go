@@ -374,6 +374,10 @@ func runSidebar() int {
 	t := defaultTmux()
 	exe := thisProgram()
 	t.setOption("@russh_sidebar_pid", strconv.Itoa(os.Getpid()))
+	sidebarPaneID := os.Getenv("TMUX_PANE")
+	if sidebarPaneID == "" {
+		sidebarPaneID = t.option("@russh_sidebar")
+	}
 	wake := subscribeWake()
 
 	s := loadSettings()
@@ -408,11 +412,8 @@ func runSidebar() int {
 	}
 
 	draw := func() {
-		current := t.option("@russh_current")
-		height := t.sidebarHeight()
-		if rawScroll, err := strconv.Atoi(t.option("@russh_scroll")); err == nil {
-			scroll = rawScroll
-		}
+		current, rawScroll, height := t.sidebarState(sidebarPaneID)
+		scroll = rawScroll
 		visible := visibleDeviceRows(height, footerLineCount(errMsg != "", len(list) > height-headerRows-3))
 		if cursor >= len(list) {
 			cursor = len(list) - 1
@@ -470,7 +471,7 @@ func runSidebar() int {
 			if !ok {
 				return 0
 			}
-			height := t.sidebarHeight()
+			_, _, height := t.sidebarState(sidebarPaneID)
 			visible := visibleDeviceRows(height, footerLineCount(errMsg != "", len(list) > height-headerRows-3))
 			switch k.kind {
 			case keyUp:

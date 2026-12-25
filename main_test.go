@@ -738,3 +738,33 @@ func TestCtrlCDuringConnectingDoesNotKillPane(t *testing.T) {
 		t.Fatal("view pane marked dead after Ctrl-C during connect")
 	}
 }
+
+func TestSidebarStateSingleRoundTrip(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "russhtviewer")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	socket := fmt.Sprintf("russhtviewer-state-test-%d", os.Getpid())
+	tm := &tmuxClient{socket: socket}
+	t.Cleanup(func() { _, _ = tm.run("kill-server") })
+
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build failed: %v", err)
+	}
+	sidebar, _, _, err := tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout: %v", err)
+	}
+	tm.setOption("@russh_current", "node-alpha")
+	tm.setOption("@russh_scroll", "4")
+
+	cur, scroll, height := tm.sidebarState(sidebar.id)
+	if cur != "node-alpha" || scroll != 4 || height < 20 {
+		t.Fatalf("sidebarState() = (%q, %d, %d), want (node-alpha, 4, >=20)", cur, scroll, height)
+	}
+}

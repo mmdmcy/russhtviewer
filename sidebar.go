@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 const (
 	refreshInterval = 60 * time.Second
 	wheelStep       = 3
+	escReadTimeout  = 100 * time.Millisecond
 )
 
 type keyKind int
@@ -22,9 +24,15 @@ const (
 	keyChar
 	keyUp
 	keyDown
+	keyLeft
+	keyRight
+	keyHome
+	keyEnd
 	keyEnter
 	keyPgUp
 	keyPgDn
+	keyEsc
+	keyCtrlC
 )
 
 type uiKey struct {
@@ -167,7 +175,7 @@ func renderSidebar(list []Device, current string, cursor, scroll, height int, lo
 	if hasError {
 		fmt.Fprintf(&b, "\x1b[31m! %s\x1b[0m\r\n", truncateRunes(errMsg, sidebarWidth-3))
 	}
-	b.WriteString("\r\n\x1b[2m 1-9/jk+↵ d desk\r\n r refresh q quit\x1b[0m")
+	b.WriteString("\r\n\x1b[2m ↑↓/1-9+↵ ^] menu\r\n d desk r ref q quit\x1b[0m")
 	return b.String()
 }
 
@@ -211,13 +219,62 @@ func (t *tmuxClient) wheelScroll(dir string) int {
 	return 0
 }
 
-func readKeys(out chan<- uiKey) {
-	raw := make(chan byte, 32)
+func setRawTTY() {
+	stty := exec.Command("stty", "-icanon", "-echo", "-isig", "min", "1", "time", "0")
+	stty.Stdin = os.Stdin
+	_ = stty.Run()
+}
+
+func restoreTTY() {
+	restore := exec.Command("stty", "sane")
+	restore.Stdin = os.Stdin
+	_ = restore.Run()
+}
+
+func parseCSI(params string, final byte) uiKey {
+	// Discard private/mouse sequences such as SGR mouse (\x1b[<...M) cleanly.
+	if strings.HasPrefix(params, "<") || strings.HasPrefix(params, "?") {
+		return uiKey{}
+	}
+	switch final {
+	case 'A':
+		return uiKey{kind: keyUp}
+	case 'B':
+		return uiKey{kind: keyDown}
+	case 'C':
+		return uiKey{kind: keyRight}
+	case 'D':
+		return uiKey{kind: keyLeft}
+	case 'H':
+		return uiKey{kind: keyHome}
+	case 'F':
+		return uiKey{kind: keyEnd}
+	case '~':
+		code := params
+		if idx := strings.IndexByte(code, ';'); idx >= 0 {
+			code = code[:idx]
+		}
+		switch code {
+		case "1", "7":
+			return uiKey{kind: keyHome}
+		case "4", "8":
+			return uiKey{kind: keyEnd}
+		case "5":
+			return uiKey{kind: keyPgUp}
+		case "6":
+			return uiKey{kind: keyPgDn}
+		}
+	}
+	return uiKey{}
+}
+
+func readKeysFrom(r io.Reader, escTimeout time.Duration, out chan<- uiKey) {
+	raw := make(chan byte, 64)
 	go func() {
 		defer close(raw)
 		buf := make([]byte, 1)
 		for {
-			n, err := os.Stdin.Read(buf)
+			n, err := r.Read(buf)
 			if n == 1 {
 				raw <- buf[0]
 			}
@@ -238,15 +295,41 @@ func readKeys(out chan<- uiKey) {
 
 	for b := range raw {
 		switch b {
+		case 0x03:
+			out <- uiKey{kind: keyCtrlC}
 		case '\r', '\n':
 			out <- uiKey{kind: keyEnter}
 		case 0x1b:
-			b2, ok := nextByte(40 * time.Millisecond)
+			b2, ok := nextByte(escTimeout)
 			if !ok {
+				out <- uiKey{kind: keyEsc}
 				continue
 			}
-			if b2 == '[' || b2 == 'O' {
-				b3, ok := nextByte(40 * time.Millisecond)
+			switch b2 {
+			case '[':
+				// Consume the entire CSI sequence (params/intermediates + final byte)
+				// so unknown sequences (e.g. SGR mouse, focus, paste) never leak chars.
+				var params strings.Builder
+				var final byte
+				for i := 0; i < 32; i++ {
+					nb, ok := nextByte(escTimeout)
+					if !ok {
+						break
+					}
+					if nb >= 0x40 && nb <= 0x7e {
+						final = nb
+						break
+					}
+					params.WriteByte(nb)
+				}
+				if final != 0 {
+					if k := parseCSI(params.String(), final); k.kind != keyNone {
+						out <- k
+					}
+				}
+			case 'O':
+				// SS3 application cursor mode (Apple Terminal / tmux smkx).
+				b3, ok := nextByte(escTimeout)
 				if !ok {
 					continue
 				}
@@ -255,12 +338,16 @@ func readKeys(out chan<- uiKey) {
 					out <- uiKey{kind: keyUp}
 				case 'B':
 					out <- uiKey{kind: keyDown}
-				case '5':
-					_, _ = nextByte(40 * time.Millisecond)
-					out <- uiKey{kind: keyPgUp}
-				case '6':
-					_, _ = nextByte(40 * time.Millisecond)
-					out <- uiKey{kind: keyPgDn}
+				case 'C':
+					out <- uiKey{kind: keyRight}
+				case 'D':
+					out <- uiKey{kind: keyLeft}
+				case 'H':
+					out <- uiKey{kind: keyHome}
+				case 'F':
+					out <- uiKey{kind: keyEnd}
+				case 'M':
+					out <- uiKey{kind: keyEnter}
 				}
 			}
 		default:
@@ -270,16 +357,16 @@ func readKeys(out chan<- uiKey) {
 	close(out)
 }
 
+func readKeys(out chan<- uiKey) {
+	readKeysFrom(os.Stdin, escReadTimeout, out)
+}
+
 func runSidebar() int {
-	stty := exec.Command("stty", "-icanon", "-echo", "-isig")
-	stty.Stdin = os.Stdin
-	_ = stty.Run()
+	setRawTTY()
 	_, _ = os.Stdout.WriteString("\x1b[?25l")
 	defer func() {
 		_, _ = os.Stdout.WriteString("\x1b[?25h")
-		restore := exec.Command("stty", "sane")
-		restore.Stdin = os.Stdin
-		_ = restore.Run()
+		restoreTTY()
 	}()
 
 	t := defaultTmux()
@@ -395,6 +482,24 @@ func runSidebar() int {
 				}
 				scroll = ensureVisible(cursor, scroll, len(list), visible)
 				t.setOption("@russh_scroll", strconv.Itoa(scroll))
+			case keyHome:
+				cursor = 0
+				scroll = ensureVisible(cursor, scroll, len(list), visible)
+				t.setOption("@russh_scroll", strconv.Itoa(scroll))
+			case keyEnd:
+				if len(list) > 0 {
+					cursor = len(list) - 1
+					scroll = ensureVisible(cursor, scroll, len(list), visible)
+					t.setOption("@russh_scroll", strconv.Itoa(scroll))
+				}
+			case keyRight, keyEsc:
+				t.focusView()
+			case keyCtrlC:
+				if t.option("@russh_current") == "" {
+					_, _ = t.run("kill-session", "-t", exactSession())
+					return 0
+				}
+				_, _ = t.run("detach-client", "-s", exactSession())
 			case keyEnter:
 				if cursor >= 0 && cursor < len(list) {
 					t.selectDevice(exe, list[cursor].Name)
@@ -455,10 +560,33 @@ func runSidebar() int {
 }
 
 func runWelcome() int {
-	fmt.Println("\n  Russht Viewer\n\n  Click a device on the left to open a shell there.\n  Each device keeps its own live shell in the background.\n\n  In the sidebar: click or 1-9 pick, arrows/jk+Enter select,\n  d desktop (when configured), r refresh, q quit.")
-	buf := make([]byte, 1)
-	_, _ = os.Stdin.Read(buf)
-	return 0
+	setRawTTY()
+	_, _ = os.Stdout.WriteString("\x1b[?25l")
+	defer func() {
+		_, _ = os.Stdout.WriteString("\x1b[?25h")
+		restoreTTY()
+	}()
+	fmt.Print("\r\n  Russht Viewer\r\n\r\n" +
+		"  Pick a device on the left (↑/↓ + Enter, 1-9, or click).\r\n" +
+		"  Each device keeps its own live shell in the background.\r\n\r\n" +
+		"  Controls:\r\n" +
+		"    ↑/↓ or j/k + Enter  open or switch device\r\n" +
+		"    Ctrl-]              jump between sidebar and shell\r\n" +
+		"    d                   open desktop (when configured)\r\n" +
+		"    r                   refresh device list\r\n" +
+		"    Ctrl-C              detach (keep shells) or quit\r\n" +
+		"    q                   quit viewer (from sidebar)\r\n")
+	// Never echo raw escape sequences or exit with "Pane is dead" if the
+	// welcome pane is ever focused; immediately hand focus back to the sidebar.
+	t := defaultTmux()
+	buf := make([]byte, 32)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if err != nil || n == 0 {
+			return 0
+		}
+		t.focusSidebar()
+	}
 }
 
 func connectDevice(device string, inViewer bool) int {
@@ -500,13 +628,26 @@ func connectDevice(device string, inViewer bool) int {
 		if code != 0 {
 			suffix = " with an error"
 		}
-		fmt.Printf("\n[%s: disconnected%s] press Enter to reconnect or click a device on the left\n", device, suffix)
+		fmt.Printf("\r\n[%s: disconnected%s] Enter to reconnect, Ctrl-] or click left for sidebar\r\n", device, suffix)
+		setRawTTY()
 		var buf [1]byte
-		n, err := os.Stdin.Read(buf[:])
-		if err != nil || n == 0 {
-			return code
+		reconnect := false
+		for {
+			n, err := os.Stdin.Read(buf[:])
+			if err != nil || n == 0 {
+				restoreTTY()
+				return code
+			}
+			if buf[0] == '\r' || buf[0] == '\n' {
+				reconnect = true
+				break
+			}
+			if buf[0] == 0x03 || buf[0] == 0x1b {
+				defaultTmux().focusSidebar()
+			}
 		}
-		if buf[0] != '\r' && buf[0] != '\n' {
+		restoreTTY()
+		if !reconnect {
 			return code
 		}
 	}
@@ -535,8 +676,15 @@ func runDesktop(device string) int {
 			code = 127
 		}
 	}
-	fmt.Printf("\n[%s desktop: closed] click a device on the left\n", device)
-	var buf [1]byte
-	_, _ = os.Stdin.Read(buf[:])
-	return code
+	fmt.Printf("\r\n[%s desktop: closed] Ctrl-] or click left for sidebar\r\n", device)
+	setRawTTY()
+	defer restoreTTY()
+	buf := make([]byte, 32)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if err != nil || n == 0 {
+			return code
+		}
+		defaultTmux().focusSidebar()
+	}
 }

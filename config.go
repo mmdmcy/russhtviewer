@@ -8,10 +8,12 @@ import (
 )
 
 const (
-	version      = "0.5.0"
-	sessionName  = "russh"
-	sidebarWidth = 24
-	headerRows   = 2
+	version       = "0.5.1"
+	sessionName   = "russh"
+	defaultSocket = "russhtviewer"
+	socketEnvVar  = "RUSSH_TMUX_SOCKET"
+	sidebarWidth  = 24
+	headerRows    = 2
 )
 
 // Settings holds read-only user configuration loaded from
@@ -71,7 +73,8 @@ func loadSettings() Settings {
 }
 
 // resolveProgram returns name if it contains a path separator or exists on
-// PATH; otherwise it falls back to ~/.local/bin/<name> when present.
+// PATH; otherwise it falls back to ~/.local/bin and standard Homebrew/local
+// binary directories when present.
 func resolveProgram(name string) string {
 	if strings.ContainsRune(name, '/') {
 		return name
@@ -79,10 +82,15 @@ func resolveProgram(name string) string {
 	if _, err := exec.LookPath(name); err == nil {
 		return name
 	}
+	var dirs []string
 	if home := os.Getenv("HOME"); home != "" {
-		local := filepath.Join(home, ".local", "bin", name)
-		if info, err := os.Stat(local); err == nil && !info.IsDir() {
-			return local
+		dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+	}
+	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	for _, dir := range dirs {
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
 		}
 	}
 	return name

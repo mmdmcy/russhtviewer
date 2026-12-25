@@ -71,12 +71,15 @@ In the sidebar:
 | Input | Does |
 |-------|------|
 | click, `1`-`9`, or `Up`/`Down`/`j`/`k` + `Enter` | Switches the right pane to that device (keeping other shells alive in the background). |
-| mouse wheel, `PgUp`/`PgDn` | Scrolls the sidebar list when there are more devices than rows. |
+| `Ctrl-]` | Jumps between the sidebar and the active device shell from anywhere (no mouse needed). |
+| `Right` or `Esc` | Returns focus from the sidebar to the currently open device shell. |
+| mouse wheel, `PgUp`/`PgDn`, `Home`/`End` | Scrolls the sidebar list when there are more devices than rows. |
 | `d` | Opens the current device's desktop in its own pane (when `desktop` is set). |
 | `r` | Refreshes the device list. The sidebar also refreshes every minute. |
-| `q` | Closes the viewer (only when the sidebar pane is focused). |
+| `Ctrl-C` | Detaches cleanly (keeping open shells running), or quits if no shell is open yet. |
+| `q` | Closes the viewer session cleanly (only when the sidebar pane is focused). |
 
-In the view pane, every keyboard key (including `Ctrl-b`) passes straight through to the shell so nested `tmux` sessions work normally. `TMUX` and `TMUX_PANE` are stripped from spawned view shells so nested multiplexers never hijack the viewer. Mouse wheel scrolls history (entering `copy-mode -e` automatically), drag selects and copies, and `Esc` or `C-c` exits copy-mode cleanly.
+Focus starts in the sidebar so arrows, `1`-`9`, `Enter`, `Ctrl-C`, and `q` work immediately. Russht Viewer runs on its own isolated tmux socket (`-L russhtviewer`), never touching your default tmux server. In the view pane, every keyboard key except `Ctrl-]` (including `Ctrl-b`) passes straight through to the shell so nested `tmux` sessions work normally. `TMUX` and `TMUX_PANE` are stripped from spawned view shells so nested multiplexers never hijack the viewer. Mouse wheel scrolls history (entering `copy-mode -e` automatically), drag selects and copies to the OS clipboard (`pbcopy` / `wl-copy` / `xclip` / `xsel`), and `Esc` or `C-c` exits copy-mode cleanly.
 
 
 ## Build

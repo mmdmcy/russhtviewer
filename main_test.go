@@ -178,6 +178,62 @@ func TestNamesQuotesAndStripEnv(t *testing.T) {
 	}
 }
 
+func TestReadKeysEscapeParsing(t *testing.T) {
+	// Include CSI arrows, SS3 application-mode arrows, modified arrows, PgUp/PgDn,
+	// Home/End, Ctrl-C, Enter, SGR mouse (must be dropped without leaking chars),
+	// focus event (dropped), and plain char 'q'.
+	input := "" +
+		"\x1b[A" + // Up (CSI)
+		"\x1b[B" + // Down (CSI)
+		"\x1b[C" + // Right (CSI)
+		"\x1b[D" + // Left (CSI)
+		"\x1bOA" + // Up (SS3 / Apple Terminal smkx)
+		"\x1bOB" + // Down (SS3)
+		"\x1bOC" + // Right (SS3)
+		"\x1bOD" + // Left (SS3)
+		"\x1b[1;2A" + // Shift+Up
+		"\x1b[1;5B" + // Ctrl+Down
+		"\x1b[5~" + // PgUp
+		"\x1b[6~" + // PgDn
+		"\x1b[H" + // Home
+		"\x1b[F" + // End
+		"\x1b[<0;12;5M" + // SGR mouse press — must not leak '0','1','2','5','M'
+		"\x1b[I" + // Focus in — must not leak 'I'
+		"\x03" + // Ctrl-C
+		"\r" + // Enter
+		"q"
+
+	out := make(chan uiKey, 32)
+	go readKeysFrom(strings.NewReader(input), 20*time.Millisecond, out)
+
+	var got []uiKey
+	for k := range out {
+		got = append(got, k)
+	}
+	want := []uiKey{
+		{kind: keyUp},
+		{kind: keyDown},
+		{kind: keyRight},
+		{kind: keyLeft},
+		{kind: keyUp},
+		{kind: keyDown},
+		{kind: keyRight},
+		{kind: keyLeft},
+		{kind: keyUp},
+		{kind: keyDown},
+		{kind: keyPgUp},
+		{kind: keyPgDn},
+		{kind: keyHome},
+		{kind: keyEnd},
+		{kind: keyCtrlC},
+		{kind: keyEnter},
+		{kind: keyChar, ch: 'q'},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("readKeysFrom =\n%#v\nwant\n%#v", got, want)
+	}
+}
+
 func TestSidebarRowsScrollAndErrors(t *testing.T) {
 	list := []Device{
 		{Name: "here", State: "online"},
@@ -233,11 +289,16 @@ exec /bin/sh
 		t.Fatalf("write connect script: %v", err)
 	}
 
+	devicesScript := filepath.Join(tmpDir, "fake-devices.sh")
+	if err := os.WriteFile(devicesScript, []byte("#!/bin/sh\nprintf '[{\"name\":\"dev-a\",\"state\":\"online\"},{\"name\":\"dev-b\",\"state\":\"offline\"}]'\n"), 0o755); err != nil {
+		t.Fatalf("write devices script: %v", err)
+	}
+
 	cfgDir := filepath.Join(tmpDir, "config", "russhtviewer")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	cfgBody := fmt.Sprintf("connect = %s\ndevices = /bin/sh -c true\n", connectScript)
+	cfgBody := fmt.Sprintf("connect = %s\ndevices = %s\n", connectScript, devicesScript)
 	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte(cfgBody), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -259,12 +320,48 @@ exec /bin/sh
 	_, _ = tm.run("set-environment", "-g", "XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
 	_, _ = tm.run("set-environment", "-g", "SHELL", "/bin/sh")
 
-	// Proof 1: mouse/scroll/drag bindings exist, escape-time == 10, prefix == None, history-limit >= 10000.
+	waitForCapture := func(paneID, substr string) string {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			out, err := tm.run("capture-pane", "-p", "-t", paneID)
+			if err == nil && strings.Contains(out, substr) {
+				return out
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		out, _ := tm.run("capture-pane", "-p", "-t", paneID)
+		t.Fatalf("timed out waiting for %q in pane %s; captured:\n%s", substr, paneID, out)
+		return ""
+	}
+
+	// Proof 0: Focus starts in the sidebar (NOT welcome), and arrow keys move the
+	// cursor in the sidebar instead of echoing ^[[B into welcome.
+	sidebarPane, welcomePane, _, err := tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout: %v", err)
+	}
+	if activeRole, err := tm.run("display-message", "-p", "-t", exactSession()+":", "#{@russh_role}"); err != nil || activeRole != "sidebar" {
+		t.Fatalf("initial active pane role = %q (err=%v), want sidebar", activeRole, err)
+	}
+	waitForCapture(sidebarPane.id, "dev-a")
+	waitForCapture(welcomePane.id, "Russht Viewer")
+
+	// Send Down arrow into the active (sidebar) pane: cursor must move from ">● here" to ">● dev-a".
+	if _, err := tm.run("send-keys", "-t", exactSession()+":", "Down"); err != nil {
+		t.Fatalf("send Down: %v", err)
+	}
+	waitForCapture(sidebarPane.id, ">● dev-a")
+	if welcomeCap, err := tm.run("capture-pane", "-p", "-t", welcomePane.id); err != nil || strings.Contains(welcomeCap, "^[") {
+		t.Fatalf("welcome pane echoed escape sequence:\n%s", welcomeCap)
+	}
+
+	// Proof 1: mouse/scroll/drag/C-] bindings exist, escape-time == 10, prefix == None, history-limit >= 10000.
 	keysOut, err := tm.run("list-keys", "-T", "russh")
 	if err != nil {
 		t.Fatalf("list-keys -T russh failed: %v", err)
 	}
-	for _, needle := range []string{"MouseDown1Pane", "MouseDrag1Pane", "DoubleClick1Pane", "TripleClick1Pane", "WheelUpPane", "WheelDownPane"} {
+	for _, needle := range []string{"C-]", "MouseDown1Pane", "MouseDrag1Pane", "DoubleClick1Pane", "TripleClick1Pane", "WheelUpPane", "WheelDownPane"} {
 		if !strings.Contains(keysOut, needle) {
 			t.Errorf("missing %s binding in -T russh:\n%s", needle, keysOut)
 		}
@@ -285,27 +382,25 @@ exec /bin/sh
 		}
 	}
 
-	// Proof 2 & 3: switching here -> dev-a -> here -> dev-a strips TMUX and preserves dev-a PID alive.
+	// Proof 2 & 3: Enter on highlighted dev-a opens dev-a, strips TMUX, and preserves dev-a PID across switches.
+	if _, err := tm.run("send-keys", "-t", exactSession()+":", "Enter"); err != nil {
+		t.Fatalf("send Enter: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tm.option("@russh_current") == "dev-a" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if cur := tm.option("@russh_current"); cur != "dev-a" {
+		t.Fatalf("after Enter on dev-a, @russh_current = %q, want dev-a", cur)
+	}
 	if code := tm.selectDevice(bin, "here"); code != 0 {
 		t.Fatalf("select here returned %d", code)
 	}
 	if code := tm.selectDevice(bin, "dev-a"); code != 0 {
 		t.Fatalf("select dev-a returned %d", code)
-	}
-
-	waitForCapture := func(paneID, substr string) string {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			out, err := tm.run("capture-pane", "-p", "-t", paneID)
-			if err == nil && strings.Contains(out, substr) {
-				return out
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		out, _ := tm.run("capture-pane", "-p", "-t", paneID)
-		t.Fatalf("timed out waiting for %q in pane %s; captured:\n%s", substr, paneID, out)
-		return ""
 	}
 
 	findDevPane := func(dev string) paneInfo {
@@ -375,7 +470,7 @@ exec /bin/sh
 	if _, err := tm.run("send-keys", "-t", devABack.id, "Escape"); err != nil {
 		t.Fatalf("send Escape in copy-mode: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if inMode, _ := tm.run("display-message", "-p", "-t", devABack.id, "#{pane_in_mode}"); inMode == "0" {
 			break
@@ -422,8 +517,8 @@ exec /bin/sh
 
 	// Proof 8: CLI --version and devices error/success exit codes.
 	verOut, err := exec.Command(bin, "--version").Output()
-	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.0" {
-		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.0", strings.TrimSpace(string(verOut)), err)
+	if err != nil || strings.TrimSpace(string(verOut)) != "russhtviewer 0.5.1" {
+		t.Fatalf("--version = %q (err=%v), want russhtviewer 0.5.1", strings.TrimSpace(string(verOut)), err)
 	}
 	failScript := filepath.Join(tmpDir, "fail-devices.sh")
 	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho bad-feed >&2\nexit 1\n"), 0o755); err != nil {
@@ -452,4 +547,51 @@ exec /bin/sh
 	} else if !strings.Contains(string(out), `"name":"srv1","state":"online"`) || !strings.Contains(string(out), `"name":"srv2","state":"offline"`) {
 		t.Fatalf("unexpected devices --json output: %s", out)
 	}
+}
+
+func TestCtrlCOnWelcomeQuitsCleanly(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "russhtviewer")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	cfgDir := filepath.Join(tmpDir, "config", "russhtviewer")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte("devices = /bin/sh -c 'printf \"[]\"'\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	socket := fmt.Sprintf("russhtviewer-ctrlc-test-%d", os.Getpid())
+	tm := &tmuxClient{socket: socket}
+	t.Cleanup(func() { _, _ = tm.run("kill-server") })
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build failed: %v", err)
+	}
+	// Wait for sidebar to register and render before sending Ctrl-C.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tm.option("@russh_sidebar_pid") != "" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	// Sending Ctrl-C while no device is open must cleanly close the viewer
+	// session (never leaving a dead welcome pane).
+	if _, err := tm.run("send-keys", "-t", exactSession()+":", "C-c"); err != nil {
+		t.Fatalf("send C-c: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !tm.ok("has-session", "-t", exactSession()) {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatal("session still exists after Ctrl-C on welcome screen")
 }

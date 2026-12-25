@@ -19,7 +19,34 @@ type tmuxClient struct {
 }
 
 func defaultTmux() *tmuxClient {
-	return &tmuxClient{}
+	sock := strings.TrimSpace(os.Getenv(socketEnvVar))
+	if sock == "" {
+		sock = defaultSocket
+	}
+	return &tmuxClient{socket: sock}
+}
+
+func tmuxBin() string {
+	return resolveProgram("tmux")
+}
+
+func detectCopyCommand() string {
+	candidates := [][]string{
+		{"pbcopy"},
+		{"wl-copy"},
+		{"xclip", "-in", "-selection", "clipboard"},
+		{"xsel", "-bi"},
+	}
+	for _, cand := range candidates {
+		path := resolveProgram(cand[0])
+		if _, err := exec.LookPath(path); err == nil {
+			if len(cand) == 1 {
+				return path
+			}
+			return path + " " + strings.Join(cand[1:], " ")
+		}
+	}
+	return ""
 }
 
 func (t *tmuxClient) args(rest ...string) []string {
@@ -33,7 +60,10 @@ func (t *tmuxClient) args(rest ...string) []string {
 }
 
 func (t *tmuxClient) run(args ...string) (string, error) {
-	cmd := exec.Command("tmux", t.args(args...)...)
+	cmd := exec.Command(tmuxBin(), t.args(args...)...)
+	if t.socket != "" {
+		cmd.Env = append(os.Environ(), socketEnvVar+"="+t.socket)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -147,24 +177,32 @@ func sanitizeWindowName(label string) string {
 // build creates the viewer tmux session with a fixed sidebar on the left and
 // a persistent view slot on the right.
 func (t *tmuxClient) build(exe string) error {
-	view, err := t.run(
+	newArgs := []string{
 		"new-session", "-d", "-s", sessionName,
 		"-n", "viewer",
 		"-x", "200", "-y", "50",
 		"-P", "-F", "#{pane_id}",
-		exe, "__welcome",
-	)
+	}
+	if t.socket != "" {
+		newArgs = append(newArgs, "-e", socketEnvVar+"="+t.socket)
+	}
+	newArgs = append(newArgs, exe, "__welcome")
+	view, err := t.run(newArgs...)
 	if err != nil {
 		return fmt.Errorf("could not start a tmux session: %w", err)
 	}
 	width := strconv.Itoa(sidebarWidth)
-	sidebar, err := t.run(
+	splitArgs := []string{
 		"split-window", "-h", "-b", "-d",
 		"-P", "-F", "#{pane_id}",
 		"-l", width,
 		"-t", view,
-		exe, "__sidebar",
-	)
+	}
+	if t.socket != "" {
+		splitArgs = append(splitArgs, "-e", socketEnvVar+"="+t.socket)
+	}
+	splitArgs = append(splitArgs, exe, "__sidebar")
+	sidebar, err := t.run(splitArgs...)
 	if err != nil {
 		return fmt.Errorf("could not split the tmux window: %w", err)
 	}
@@ -179,8 +217,19 @@ func (t *tmuxClient) build(exe string) error {
 	t.setPaneOption(view, "@russh_dev", "")
 	t.setPaneOption(view, "remain-on-exit", "on")
 
-	// Fast Escape handling and generous scrollback.
+	// Keep the socket name available to internal helper subcommands (__sidebar,
+	// __welcome, __click, __wheel) spawned inside this isolated server.
+	if t.socket != "" {
+		_, _ = t.run("set-environment", "-g", socketEnvVar, t.socket)
+	}
+
+	// Fast Escape handling, OS clipboard copy (so Apple Terminal drag-copy
+	// writes to macOS clipboard without OSC 52), and generous scrollback.
 	t.setServerOption("escape-time", strconv.Itoa(escapeTimeMS))
+	t.setServerOption("set-clipboard", "on")
+	if copyCmd := detectCopyCommand(); copyCmd != "" {
+		t.setServerOption("copy-command", copyCmd)
+	}
 	if cur, err := t.run("show-options", "-gv", "history-limit"); err == nil {
 		if n, convErr := strconv.Atoi(cur); convErr != nil || n < minHistoryLimit {
 			t.setOption("history-limit", strconv.Itoa(minHistoryLimit))
@@ -190,8 +239,8 @@ func (t *tmuxClient) build(exe string) error {
 	}
 
 	// Pass every keyboard key straight through to the active pane so nested
-	// tmux sessions keep Ctrl-b. Use emacs copy-mode on this session so Esc
-	// always exits copy-mode cleanly without altering global key tables.
+	// tmux sessions keep Ctrl-b. Ctrl-] toggles focus between the sidebar and
+	// the active device pane. Use emacs copy-mode so Esc always exits cleanly.
 	for _, opt := range [][2]string{
 		{"prefix", "None"},
 		{"prefix2", "None"},
@@ -212,8 +261,13 @@ func (t *tmuxClient) build(exe string) error {
 
 	quotedExe := shellQuote(exe)
 	isSidebar := "#{==:#{@russh_role},sidebar}"
+	isWelcome := "#{==:#{@russh_dev},}"
+	hasCurrent := "#{!=:#{@russh_current},}"
 	runShell := func(sub string) string {
 		inner := quotedExe + " " + sub
+		if t.socket != "" {
+			inner = socketEnvVar + "=" + shellQuote(t.socket) + " " + inner
+		}
 		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(inner)
 		return fmt.Sprintf(`run-shell -b "%s"`, escaped)
 	}
@@ -231,11 +285,19 @@ func (t *tmuxClient) build(exe string) error {
 		}
 	}
 
+	// Ctrl-] toggles focus between the sidebar (left) and the active device
+	// pane (right) without clobbering Ctrl-b, Shift-Tab, or shell shortcuts.
+	mustBind(
+		"bind-key", "-T", "russh", "C-]",
+		"if-shell", "-F", isSidebar,
+		fmt.Sprintf("if-shell -F %q 'select-pane -R'", hasCurrent),
+		"select-pane -L",
+	)
 	mustBind(
 		"bind-key", "-T", "russh", "MouseDown1Pane",
 		"if-shell", "-F", isSidebar,
 		clickCmd,
-		"select-pane -t = ; send-keys -M",
+		fmt.Sprintf("if-shell -F %q 'select-pane -L' 'select-pane -t = ; send-keys -M'", isWelcome),
 	)
 	for _, ev := range []string{"DoubleClick1Pane", "TripleClick1Pane"} {
 		viewAction := "select-pane -t = ; if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'copy-mode -H ; send-keys -X select-word ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel'"
@@ -246,7 +308,7 @@ func (t *tmuxClient) build(exe string) error {
 			"bind-key", "-T", "russh", ev,
 			"if-shell", "-F", isSidebar,
 			clickCmd,
-			viewAction,
+			fmt.Sprintf("if-shell -F %q 'select-pane -L' %s", isWelcome, shellQuote(viewAction)),
 		)
 	}
 	mustBind(
@@ -271,7 +333,8 @@ func (t *tmuxClient) build(exe string) error {
 		return fmt.Errorf("could not bind mouse controls: %w", bindErr)
 	}
 
-	_, _ = t.run("select-pane", "-t", view)
+	// Start with focus in the sidebar so arrows, 1-9, Enter, and q work at once.
+	_, _ = t.run("select-pane", "-t", sidebar)
 	return nil
 }
 
@@ -416,6 +479,26 @@ func (t *tmuxClient) focusSidebar() {
 	}
 }
 
+func (t *tmuxClient) focusView() {
+	if t.option("@russh_current") == "" {
+		return
+	}
+	if _, activeView, _, err := t.findLayout(); err == nil && activeView.id != "" {
+		_, _ = t.run("select-pane", "-t", activeView.id)
+	}
+}
+
+func (t *tmuxClient) sessionHealthy() bool {
+	if !t.ok("has-session", "-t", exactSession()) {
+		return false
+	}
+	sidebar, _, _, err := t.findLayout()
+	if err != nil || sidebar.id == "" || sidebar.dead {
+		return false
+	}
+	return true
+}
+
 func (t *tmuxClient) sidebarHeight() int {
 	id := t.option("@russh_sidebar")
 	if id == "" {
@@ -438,17 +521,19 @@ func openViewer() int {
 		fmt.Fprintln(os.Stderr, "russhtviewer needs tmux (apt install tmux, brew install tmux)")
 		return 1
 	}
-	if !t.ok("has-session", "-t", exactSession()) {
+	if !t.sessionHealthy() {
+		if t.ok("has-session", "-t", exactSession()) {
+			_, _ = t.run("kill-session", "-t", exactSession())
+		}
 		if err := t.build(thisProgram()); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 	}
-	verb := "attach-session"
-	if os.Getenv("TMUX") != "" {
-		verb = "switch-client"
-	}
-	cmd := exec.Command("tmux", verb, "-t", exactSession())
+	cmd := exec.Command(tmuxBin(), t.args("attach-session", "-t", exactSession())...)
+	// Attach cleanly to our isolated tmux socket even if launched inside
+	// another tmux session (never hijack an outer multiplexer).
+	cmd.Env = stripTmuxEnv(os.Environ())
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

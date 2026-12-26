@@ -962,3 +962,83 @@ func TestDisconnectPromptQAndSidebarQuitClick(t *testing.T) {
 		t.Fatal("viewer session still exists after clicking 'q quit' in sidebar")
 	}
 }
+
+func TestInstallAppMacOSAndLinux(t *testing.T) {
+	origOS := installAppOS
+	t.Cleanup(func() { installAppOS = origOS })
+
+	// Reject unsafe names and bad flags.
+	for _, args := range [][]string{
+		{"--name", "../evil"},
+		{"--name", "-leading-dash"},
+		{"--name", "bad/slash"},
+		{"--name", "bad\"quote"},
+		{"--unknown"},
+	} {
+		if _, _, err := parseInstallAppArgs(args); err == nil {
+			t.Fatalf("parseInstallAppArgs(%v) succeeded, want error", args)
+		}
+	}
+
+	// macOS bundle dry-run, install, syntax check, and remove.
+	installAppOS = "darwin"
+	macDir := filepath.Join(t.TempDir(), "Apps")
+	msg, err := installApp(installAppOptions{Name: "Russht Viewer", Dir: macDir, DryRun: true, Bin: "/usr/local/bin/russhtviewer"})
+	if err != nil || !strings.Contains(msg, "Would install") {
+		t.Fatalf("mac dry-run: msg=%q err=%v", msg, err)
+	}
+	appPath := filepath.Join(macDir, "Russht Viewer.app")
+	if _, err := os.Stat(appPath); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created %s", appPath)
+	}
+	msg, err = installApp(installAppOptions{Name: "Russht Viewer", Dir: macDir, Bin: "/usr/local/bin/russhtviewer"})
+	if err != nil || !strings.Contains(msg, "Installed") {
+		t.Fatalf("mac install: msg=%q err=%v", msg, err)
+	}
+	plist, err := os.ReadFile(filepath.Join(appPath, "Contents", "Info.plist"))
+	if err != nil || !strings.Contains(string(plist), "<string>Russht Viewer</string>") {
+		t.Fatalf("Info.plist check failed: err=%v", err)
+	}
+	launcher := filepath.Join(appPath, "Contents", "MacOS", "RusshtViewer")
+	launchCmd := filepath.Join(appPath, "Contents", "Resources", "launch.command")
+	for _, p := range []string{launcher, launchCmd} {
+		st, err := os.Stat(p)
+		if err != nil || st.Mode()&0o111 == 0 {
+			t.Fatalf("expected executable %s: err=%v mode=%v", p, err, st)
+		}
+	}
+	if out, err := exec.Command("sh", "-n", launcher).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n launcher failed: %v\n%s", err, out)
+	}
+	cmdBody, _ := os.ReadFile(launchCmd)
+	if !strings.Contains(string(cmdBody), "exec '/usr/local/bin/russhtviewer'") {
+		t.Fatalf("launch.command missing exec binary: %s", cmdBody)
+	}
+	msg, err = installApp(installAppOptions{Name: "Russht Viewer", Dir: macDir, Remove: true})
+	if err != nil || !strings.Contains(msg, "Removed") {
+		t.Fatalf("mac remove: msg=%q err=%v", msg, err)
+	}
+	if _, err := os.Stat(appPath); !os.IsNotExist(err) {
+		t.Fatalf("mac remove left %s behind", appPath)
+	}
+
+	// Linux .desktop install and remove.
+	installAppOS = "linux"
+	linDir := filepath.Join(t.TempDir(), "apps")
+	msg, err = installApp(installAppOptions{Name: "Russht Viewer", Dir: linDir, Bin: "/usr/local/bin/russhtviewer"})
+	if err != nil || !strings.Contains(msg, "Installed") {
+		t.Fatalf("linux install: msg=%q err=%v", msg, err)
+	}
+	desktop := filepath.Join(linDir, "russht-viewer.desktop")
+	body, err := os.ReadFile(desktop)
+	if err != nil || !strings.Contains(string(body), "Exec=/usr/local/bin/russhtviewer") || !strings.Contains(string(body), "Terminal=true") {
+		t.Fatalf("desktop entry invalid: err=%v body=%s", err, body)
+	}
+	msg, err = installApp(installAppOptions{Name: "Russht Viewer", Dir: linDir, Remove: true})
+	if err != nil || !strings.Contains(msg, "Removed") {
+		t.Fatalf("linux remove: msg=%q err=%v", msg, err)
+	}
+	if _, err := os.Stat(desktop); !os.IsNotExist(err) {
+		t.Fatalf("linux remove left %s behind", desktop)
+	}
+}

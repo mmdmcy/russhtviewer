@@ -12,6 +12,7 @@ Usage:
   russhtviewer                   open the viewer (click a device on the left)
   russhtviewer devices [--json]  list the devices it knows
   russhtviewer connect DEVICE    a shell on one device here, without the viewer
+  russhtviewer install-app       add a desktop shortcut (.app on macOS, .desktop on Linux)
 
 Devices come from the Host entries in ~/.ssh/config and open with ssh -t,
 unless ~/.config/russhtviewer/config names commands for them, one per line:
@@ -43,6 +44,9 @@ func listCommand(asJSON bool) int {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && args[0] == "install-app" {
+		return installAppCommand(args[1:])
+	}
 	switch len(args) {
 	case 0:
 		return openViewer()

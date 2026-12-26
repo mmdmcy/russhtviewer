@@ -12,6 +12,7 @@ It uses plain SSH. It runs no agent, stores no token and opens no port.
 - `devices.go`: JSON device parsing (`machines`, `devices`, or top-level array), `~/.ssh/config` fallback and error reporting.
 - `tmux.go`: Viewer session setup, mouse/scroll/drag bindings and persistent `swap-pane` switching.
 - `sidebar.go`: Scrollable sidebar UI, keyboard navigation, refresh loop and device/desktop runners.
+- `install_app.go`, `icon.png`: Desktop shortcut installer (`install-app` creates a `.app` bundle on macOS or `.desktop` entry on Linux).
 - `wake_unix.go`, `wake_other.go`: Instant sidebar wakeup (`SIGUSR1` on Unix, no-op stub on Windows).
 - `main_test.go`: Unit tests and isolated tmux integration tests.
 - `docs/architecture.md`: How the viewer, sidebar and persistent panes fit together.
@@ -64,6 +65,7 @@ A device name may hold letters, digits and `-_.@`, must not start with `-`, and 
 russhtviewer                    # open the viewer; click a device
 russhtviewer devices [--json]   # list the devices it knows
 russhtviewer connect DEVICE     # one device's shell in this terminal, without the viewer
+russhtviewer install-app        # create a desktop shortcut (.app on macOS, .desktop on Linux)
 ```
 
 In the sidebar:

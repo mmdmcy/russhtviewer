@@ -181,10 +181,40 @@ func renderSidebar(list []Device, current string, cursor, scroll, height int, lo
 	return b.String()
 }
 
-func (t *tmuxClient) clickAt(exe, yStr string) int {
+func sidebarQuitHit(listLen, scroll, visible int, hasError bool, y, x int) bool {
+	end := scroll + visible
+	if end > listLen {
+		end = listLen
+	}
+	row := headerRows + (end - scroll)
+	if end < listLen {
+		row++
+	}
+	if hasError {
+		row++
+	}
+	// Blank line + first help line (" ↑↓+↵ 1-9 ^] menu") precede " d desk r ref q quit".
+	quitRow := row + 2
+	return y == quitRow && x >= 13
+}
+
+func shouldCloseOnExit(isLocal bool, code int) bool {
+	if isLocal {
+		return code >= 0 && code != 127
+	}
+	return code == 0
+}
+
+func (t *tmuxClient) clickAt(exe, yStr, xStr string) int {
 	y, err := strconv.Atoi(strings.TrimSpace(yStr))
 	if err != nil || y < 0 {
 		return 2
+	}
+	x := -1
+	if strings.TrimSpace(xStr) != "" {
+		if parsed, convErr := strconv.Atoi(strings.TrimSpace(xStr)); convErr == nil {
+			x = parsed
+		}
 	}
 	list := decodeDevices(t.option("@russh_list"))
 	scroll, _ := strconv.Atoi(t.option("@russh_scroll"))
@@ -192,6 +222,11 @@ func (t *tmuxClient) clickAt(exe, yStr string) int {
 	height := t.sidebarHeight()
 	visible := visibleDeviceRows(height, footerLineCount(errMsg != "", len(list) > height-headerRows-3))
 	scroll = clampScroll(scroll, len(list), visible)
+
+	if x >= 0 && sidebarQuitHit(len(list), scroll, visible, errMsg != "", y, x) {
+		t.quit()
+		return 0
+	}
 
 	dev, _, ok := deviceAtRow(list, scroll, visible, y)
 	if !ok {
@@ -514,7 +549,7 @@ func runSidebar() int {
 				t.focusView()
 			case keyCtrlC:
 				if t.option("@russh_current") == "" {
-					_, _ = t.run("kill-session", "-t", exactSession())
+					t.quit()
 					return 0
 				}
 				_, _ = t.run("detach-client", "-s", exactSession())
@@ -525,7 +560,7 @@ func runSidebar() int {
 			case keyChar:
 				switch k.ch {
 				case 'q':
-					_, _ = t.run("kill-session", "-t", exactSession())
+					t.quit()
 					return 0
 				case 'r':
 					startRefresh()
@@ -648,9 +683,10 @@ func connectDevice(device string, inViewer bool) int {
 	}
 	s := loadSettings()
 	selfHost := localHostName()
+	local := isLocalDevice(device, selfHost)
 	for {
 		var cmd *exec.Cmd
-		if isLocalDevice(device, selfHost) {
+		if local {
 			shell := os.Getenv("SHELL")
 			if shell == "" {
 				shell = "/bin/sh"
@@ -678,11 +714,15 @@ func connectDevice(device string, inViewer bool) int {
 		if !inViewer {
 			return code
 		}
+		if shouldCloseOnExit(local, code) {
+			defaultTmux().closeViewPane(os.Getenv("TMUX_PANE"))
+			return code
+		}
 		suffix := ""
 		if code != 0 {
 			suffix = " with an error"
 		}
-		fmt.Printf("\r\n[%s: disconnected%s]\r\nEnter reconnect · Ctrl-] sidebar\r\n", device, suffix)
+		fmt.Printf("\r\n[%s: disconnected%s]\r\nEnter reconnect · q quit · Ctrl-] sidebar\r\n", device, suffix)
 		setRawTTY()
 		var buf [1]byte
 		reconnect := false
@@ -695,6 +735,11 @@ func connectDevice(device string, inViewer bool) int {
 			if buf[0] == '\r' || buf[0] == '\n' {
 				reconnect = true
 				break
+			}
+			if buf[0] == 'q' || buf[0] == 'Q' {
+				restoreTTY()
+				defaultTmux().quit()
+				return code
 			}
 			if buf[0] == 0x03 || buf[0] == 0x1b {
 				defaultTmux().focusSidebar()
@@ -733,13 +778,18 @@ func runDesktop(device string) int {
 			code = 127
 		}
 	}
-	fmt.Printf("\r\n[%s desktop: closed]\r\nCtrl-] or click left for sidebar\r\n", device)
+	fmt.Printf("\r\n[%s desktop: closed]\r\nq quit · Ctrl-] or click left for sidebar\r\n", device)
 	setRawTTY()
 	defer restoreTTY()
 	buf := make([]byte, 32)
 	for {
 		n, err := os.Stdin.Read(buf)
 		if err != nil || n == 0 {
+			return code
+		}
+		if n == 1 && (buf[0] == 'q' || buf[0] == 'Q') {
+			restoreTTY()
+			defaultTmux().quit()
 			return code
 		}
 		defaultTmux().focusSidebar()

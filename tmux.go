@@ -271,7 +271,7 @@ func (t *tmuxClient) build(exe string) error {
 		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(inner)
 		return fmt.Sprintf(`run-shell -b "%s"`, escaped)
 	}
-	clickCmd := runShell("__click '#{mouse_y}'")
+	clickCmd := runShell("__click '#{mouse_y}' '#{mouse_x}'")
 	wheelUpCmd := runShell("__wheel up")
 	wheelDownCmd := runShell("__wheel down")
 
@@ -536,6 +536,53 @@ func (t *tmuxClient) focusView() {
 	if _, activeView, _, err := t.findLayout(); err == nil && activeView.id != "" {
 		_, _ = t.run("select-pane", "-t", activeView.id)
 	}
+}
+
+func (t *tmuxClient) quit() {
+	_, _ = t.run("kill-session", "-t", exactSession())
+}
+
+// closeViewPane closes a view pane whose shell exited cleanly. When it is the
+// visible pane, another live view pane is swapped in; if none remain, the
+// whole viewer session closes cleanly back to the terminal.
+func (t *tmuxClient) closeViewPane(paneID string) {
+	sidebar, activeView, all, err := t.findLayout()
+	if err != nil {
+		t.quit()
+		return
+	}
+	if paneID == "" {
+		paneID = activeView.id
+	}
+	if paneID != activeView.id {
+		_, _ = t.run("kill-pane", "-t", paneID)
+		return
+	}
+	var other *paneInfo
+	for i := range all {
+		p := &all[i]
+		if p.role == "view" && p.id != paneID && p.dev != "" && !p.dead {
+			other = p
+			break
+		}
+	}
+	if other == nil {
+		t.quit()
+		return
+	}
+	label := strings.TrimPrefix(other.dev, "desktop:")
+	if _, err := t.run(
+		"swap-pane", "-d", "-s", other.id, "-t", activeView.id, ";",
+		"resize-pane", "-t", sidebar.id, "-x", strconv.Itoa(sidebarWidth), ";",
+		"set-option", "-t", sessionTarget(), "@russh_view", other.id, ";",
+		"set-option", "-t", sessionTarget(), "@russh_current", label, ";",
+		"select-pane", "-t", other.id,
+	); err != nil {
+		t.quit()
+		return
+	}
+	t.wakeSidebar()
+	_, _ = t.run("kill-pane", "-t", activeView.id)
 }
 
 func (t *tmuxClient) sessionHealthy() bool {

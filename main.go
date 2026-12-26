@@ -70,13 +70,17 @@ func run(args []string) int {
 		case "connect":
 			return connectDevice(args[1], false)
 		case "__click":
-			return defaultTmux().clickAt(thisProgram(), args[1])
+			return defaultTmux().clickAt(thisProgram(), args[1], "")
 		case "__wheel":
 			return defaultTmux().wheelScroll(args[1])
 		case "__connect":
 			return connectDevice(args[1], true)
 		case "__desktop":
 			return runDesktop(args[1])
+		}
+	case 3:
+		if args[0] == "__click" {
+			return defaultTmux().clickAt(thisProgram(), args[1], args[2])
 		}
 	}
 	fmt.Fprintln(os.Stderr, helpText)

@@ -508,7 +508,7 @@ exec /bin/sh
 	if s := tm.option("@russh_scroll"); s != "0" {
 		t.Fatalf("@russh_scroll after up = %q, want 0", s)
 	}
-	if code := tm.clickAt(bin, "2"); code != 0 {
+	if code := tm.clickAt(bin, "2", ""); code != 0 {
 		t.Fatalf("clickAt row 2 returned %d", code)
 	}
 	if cur := tm.option("@russh_current"); cur != "here" {
@@ -766,5 +766,199 @@ func TestSidebarStateSingleRoundTrip(t *testing.T) {
 	cur, scroll, height := tm.sidebarState(sidebar.id)
 	if cur != "node-alpha" || scroll != 4 || height < 20 {
 		t.Fatalf("sidebarState() = (%q, %d, %d), want (node-alpha, 4, >=20)", cur, scroll, height)
+	}
+}
+
+func TestShouldCloseOnExitAndSidebarQuitHit(t *testing.T) {
+	if !shouldCloseOnExit(true, 0) || !shouldCloseOnExit(true, 1) || !shouldCloseOnExit(true, 130) {
+		t.Fatal("local shell normal exit should close pane")
+	}
+	if shouldCloseOnExit(true, -1) || shouldCloseOnExit(true, 127) {
+		t.Fatal("local shell signal/exec failure should stay on disconnect prompt")
+	}
+	if !shouldCloseOnExit(false, 0) {
+		t.Fatal("remote clean exit (0) should close pane")
+	}
+	if shouldCloseOnExit(false, 1) || shouldCloseOnExit(false, 255) || shouldCloseOnExit(false, -1) {
+		t.Fatal("remote non-zero exit should stay on disconnect prompt")
+	}
+
+	// 2 devices, no scroll overflow, no error:
+	// rows 0-1 header, rows 2-3 devices, row 4 blank, row 5 help1, row 6 help2 (" d desk r ref q quit").
+	if !sidebarQuitHit(2, 0, 10, false, 6, 14) || !sidebarQuitHit(2, 0, 10, false, 6, 19) {
+		t.Fatal("expected click on 'q quit' to hit")
+	}
+	if sidebarQuitHit(2, 0, 10, false, 6, 10) || sidebarQuitHit(2, 0, 10, false, 5, 16) {
+		t.Fatal("unexpected quit hit outside 'q quit'")
+	}
+	// With error line and overflow below, quitRow shifts down by 2 (rows 4=more, 5=err, 6=blank, 7=help1, 8=help2).
+	if !sidebarQuitHit(10, 0, 2, true, 8, 15) {
+		t.Fatal("expected click on shifted 'q quit' row to hit")
+	}
+}
+
+func TestExitingLastShellQuitsViewerCleanly(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "russhtviewer")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	connectScript := filepath.Join(tmpDir, "fake-ssh.sh")
+	if err := os.WriteFile(connectScript, []byte("#!/bin/sh\necho READY:$1\nexec /bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write connect script: %v", err)
+	}
+	devScript := filepath.Join(tmpDir, "devs.sh")
+	if err := os.WriteFile(devScript, []byte("#!/bin/sh\nprintf '[{\"name\":\"dev-a\",\"state\":\"online\"},{\"name\":\"dev-b\",\"state\":\"online\"}]'\n"), 0o755); err != nil {
+		t.Fatalf("write devs script: %v", err)
+	}
+	cfgDir := filepath.Join(tmpDir, "config", "russhtviewer")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	cfgBody := fmt.Sprintf("connect = %s\ndevices = %s\n", connectScript, devScript)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte(cfgBody), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	socket := fmt.Sprintf("russhtviewer-exit-test-%d", os.Getpid())
+	tm := &tmuxClient{socket: socket}
+	t.Cleanup(func() { _, _ = tm.run("kill-server") })
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build failed: %v", err)
+	}
+	if code := tm.selectDevice(bin, "dev-a"); code != 0 {
+		t.Fatalf("select dev-a returned %d", code)
+	}
+	if code := tm.selectDevice(bin, "dev-b"); code != 0 {
+		t.Fatalf("select dev-b returned %d", code)
+	}
+
+	_, activeView, _, err := tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if capOut, _ := tm.run("capture-pane", "-p", "-t", activeView.id); strings.Contains(capOut, "READY:dev-b") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Typing exit in dev-b while dev-a is still alive closes dev-b and switches to dev-a.
+	if _, err := tm.run("send-keys", "-t", activeView.id, "exit", "Enter"); err != nil {
+		t.Fatalf("send exit to dev-b: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tm.option("@russh_current") == "dev-a" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if cur := tm.option("@russh_current"); cur != "dev-a" {
+		t.Fatalf("after exiting dev-b, @russh_current = %q, want dev-a", cur)
+	}
+
+	// Typing exit in dev-a (the last live shell) quits the whole viewer cleanly.
+	_, activeView, _, err = tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout for dev-a: %v", err)
+	}
+	if _, err := tm.run("send-keys", "-t", activeView.id, "exit", "Enter"); err != nil {
+		t.Fatalf("send exit to dev-a: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !tm.ok("has-session", "-t", exactSession()) {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("viewer session still exists after exiting the last live shell")
+}
+
+func TestDisconnectPromptQAndSidebarQuitClick(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "russhtviewer")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	failScript := filepath.Join(tmpDir, "fail-ssh.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho connect-failed\nexit 255\n"), 0o755); err != nil {
+		t.Fatalf("write fail script: %v", err)
+	}
+	devScript := filepath.Join(tmpDir, "devs.sh")
+	if err := os.WriteFile(devScript, []byte("#!/bin/sh\nprintf '[{\"name\":\"down-box\",\"state\":\"offline\"}]'\n"), 0o755); err != nil {
+		t.Fatalf("write devs script: %v", err)
+	}
+	cfgDir := filepath.Join(tmpDir, "config", "russhtviewer")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	cfgBody := fmt.Sprintf("connect = %s\ndevices = %s\n", failScript, devScript)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte(cfgBody), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	// 1. Pressing 'q' on the disconnected error prompt quits the viewer cleanly.
+	socket := fmt.Sprintf("russhtviewer-qquit-test-%d", os.Getpid())
+	tm := &tmuxClient{socket: socket}
+	t.Cleanup(func() { _, _ = tm.run("kill-server") })
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build failed: %v", err)
+	}
+	if code := tm.selectDevice(bin, "down-box"); code != 0 {
+		t.Fatalf("select down-box returned %d", code)
+	}
+	_, viewPane, _, err := tm.findLayout()
+	if err != nil {
+		t.Fatalf("findLayout: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if capOut, _ := tm.run("capture-pane", "-p", "-t", viewPane.id); strings.Contains(capOut, "q quit") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if _, err := tm.run("send-keys", "-t", viewPane.id, "q"); err != nil {
+		t.Fatalf("send q: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !tm.ok("has-session", "-t", exactSession()) {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if tm.ok("has-session", "-t", exactSession()) {
+		t.Fatal("viewer session still exists after pressing q on disconnect prompt")
+	}
+
+	// 2. Clicking "q quit" in the sidebar footer closes the viewer cleanly.
+	if err := tm.build(bin); err != nil {
+		t.Fatalf("tm.build (2) failed: %v", err)
+	}
+	list := []Device{{Name: "here", State: "online"}, {Name: "down-box", State: "offline"}}
+	tm.setOption("@russh_list", encodeDevices(list))
+	tm.setOption("@russh_scroll", "0")
+	tm.setOption("@russh_error", "")
+	// 2 devices -> rows 2-3, row 4 blank, row 5 help1, row 6 " d desk r ref q quit".
+	if code := tm.clickAt(bin, "6", "16"); code != 0 {
+		t.Fatalf("clickAt quit returned %d", code)
+	}
+	if tm.ok("has-session", "-t", exactSession()) {
+		t.Fatal("viewer session still exists after clicking 'q quit' in sidebar")
 	}
 }
